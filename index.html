@@ -11,12 +11,12 @@
 </head>
 <body>
 
-  <!-- One-time per-device user picker  -->
+  <!-- One-time per-device user picker -->
   <div id="user-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
       <div class="modal-eyebrow">Movie Room</div>
       <h2>Who's watching?</h2>
-      <p>Your choice is remembered on this device. You can switch anytime from the top bar.</p>
+      <p>Your profile is saved on this device. You can switch anytime from the top bar.</p>
       <div class="user-choices">
         <button id="pick-pratishtha" class="user-card user-pratishtha" type="button">
           <span class="avatar">P</span>
@@ -42,8 +42,9 @@
 
     <div class="topbar-actions">
       <button id="cc-btn" class="btn-ghost active" type="button" title="Toggle subtitles">CC</button>
-      <button id="resync-btn" class="btn-ghost" type="button" title="Jump to partner's timestamp">Resync</button>
-      <button id="setup-btn" class="btn-ghost" type="button" title="Movie URL and subtitles">Media</button>
+      <button id="resync-btn" class="btn-ghost" type="button" title="Force sync now">Resync</button>
+      <!-- Hidden by default; revealed only for Abhi -->
+      <button id="setup-btn" class="btn-ghost hidden" type="button" title="Movie URL and subtitles">Media</button>
       <button id="chat-toggle-btn" class="btn-ghost active" type="button" title="Show or hide chat">Chat</button>
       <button id="user-pill" class="user-pill" type="button" title="Switch user">
         <span class="pill-dot"></span>
@@ -52,8 +53,8 @@
     </div>
   </header>
 
-  <!-- Collapsible media drawer (Tigris URL + .srt subtitles) -->
-  <section id="setup-drawer" class="setup-drawer">
+  <!-- Collapsible media drawer (Abhi only) -->
+  <section id="setup-drawer" class="setup-drawer hidden">
     <div class="drawer-inner">
       <div class="field-group url-group">
         <input id="url-input" type="url" placeholder="Paste Tigris 7-day Signed URL..." />
@@ -69,30 +70,51 @@
     </div>
   </section>
 
-  <!-- Main workspace: video player + chat panel -->
+  <!-- Main workspace: video player + Discord-style chat -->
   <main class="workspace" id="workspace">
     <section class="player-wrap">
-      <!-- No crossorigin attribute so Tigris signed URLs play without CORS setup -->
+      <!-- No crossorigin attribute so Tigris signed URLs stream without CORS rules -->
       <video id="video" controls playsinline preload="auto"></video>
+
+      <!-- Subtle empty state shown before a movie URL is loaded -->
+      <div id="empty-state" class="empty-state">
+        <div class="empty-icon">▶</div>
+        <div id="empty-state-text">Waiting for movie to load</div>
+      </div>
+
+      <!-- Subtle partner buffering banner -->
+      <div id="buffer-banner" class="buffer-banner hidden" aria-live="polite">
+        <span class="spinner"></span>
+        <span id="buffer-banner-text">Waiting for partner to buffer…</span>
+      </div>
+
       <div id="toast" class="toast" aria-live="polite"></div>
     </section>
 
     <aside class="chat-panel" id="chat-panel">
       <div class="chat-header">
-        <span class="chat-title">Chat</span>
+        <div class="chat-channel">
+          <span class="channel-hash">#</span>
+          <span>movie-chat</span>
+        </div>
         <button id="clear-chat-btn" class="btn-ghost small" type="button" title="Clear chat for both">Clear</button>
       </div>
 
-      <div id="messages" class="messages"></div>
+      <div class="messages-wrap">
+        <div id="messages" class="messages"></div>
+        <button id="new-msg-btn" class="new-msg-btn hidden" type="button">New messages ↓</button>
+      </div>
 
       <form id="chat-form" class="chat-form">
-        <input id="chat-input" type="text" placeholder="Message..." autocomplete="off" />
-        <button type="submit" class="send-btn" aria-label="Send message">
-          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-            <path d="M22 2L11 13"></path>
-            <path d="M22 2L15 22L11 13L2 9L22 2Z"></path>
-          </svg>
-        </button>
+        <div class="chat-input-box">
+          <input id="chat-input" type="text" placeholder="Message #movie-chat" autocomplete="off" />
+          <button type="submit" class="send-btn" aria-label="Send message">
+            <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+              <path d="M22 2L11 13"></path>
+              <path d="M22 2L15 22L11 13L2 9L22 2Z"></path>
+            </svg>
+          </button>
+        </div>
       </form>
     </aside>
   </main>
