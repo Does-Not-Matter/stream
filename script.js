@@ -1,11 +1,19 @@
 // Firebase Modular JS SDK v13.5.1
 import { initializeApp } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-app.js";
 import {
-  getDatabase, ref, set, push, onValue, query, limitToLast, remove
+  getDatabase,
+  ref,
+  set,
+  push,
+  onValue,
+  query,
+  limitToLast,
+  remove,
+  onDisconnect
 } from "https://www.gstatic.com/firebasejs/13.5.1/firebase-database.js";
 
 // =========================================================
-// 1. FIREBASE CONFIG (paste your project's config below)
+// 1. FIREBASE CONFIG (paste your existing config here)
 // =========================================================
 const firebaseConfig = {
   apiKey: "AIzaSyBPAZntjmaoJCKkohomTusYNjdNYgGIWG0",
@@ -20,14 +28,15 @@ const firebaseConfig = {
 const app = initializeApp(firebaseConfig);
 const db = getDatabase(app);
 
-// Clean root-level paths (no unnecessary room ID)
 const mediaRef = ref(db, "media");
 const playbackRef = ref(db, "playback");
+const heartbeatRef = ref(db, "heartbeat");
+const bufferingRef = ref(db, "buffering");
 const subtitlesRef = ref(db, "subtitles");
 const chatRef = ref(db, "chat");
 
 // =========================================================
-// 2. DOM ELEMENTS & STATE
+// 2. DOM REFERENCES & STATE
 // =========================================================
 const ALLOWED_USERS = ["Pratishtha", "Abhi"];
 
@@ -53,27 +62,55 @@ const clearSubBtn = document.getElementById("clear-sub-btn");
 
 const workspace = document.getElementById("workspace");
 const video = document.getElementById("video");
+const emptyState = document.getElementById("empty-state");
+const emptyStateText = document.getElementById("empty-state-text");
+const bufferBanner = document.getElementById("buffer-banner");
+const bufferBannerText = document.getElementById("buffer-banner-text");
 const toastEl = document.getElementById("toast");
 
 const chatPanel = document.getElementById("chat-panel");
 const messagesEl = document.getElementById("messages");
+const newMsgBtn = document.getElementById("new-msg-btn");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const clearChatBtn = document.getElementById("clear-chat-btn");
 
-// Unique tab ID prevents reacting to our own Firebase playback writes
+// Keep audio pitch natural during subtle 0.90x-1.10x drift catch-up
+video.preservesPitch = true;
+video.webkitPreservesPitch = true;
+
 const clientId = Math.random().toString(36).slice(2, 10);
+const makeActionId = () => `${clientId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
 
 let currentUser = localStorage.getItem("movieRoomUser");
 let serverOffset = 0;
 let currentMediaUrl = "";
+
+// Sync & buffering state
 let latestPlayback = null;
-let suppressLocalUntil = 0;
+let latestHeartbeat = null;
+let lastAppliedActionId = null;
+let bufferingMap = {};
+let isSelfBuffering = false;
+let pausedForPartnerBuffer = false;
+let bufferReportTimer = null;
+let bufferKeepaliveTimer = null;
+let myBufferRef = null;
+
+// Separate suppression windows so remote play never blocks a real user pause
+let ignorePlayUntil = 0;
+let ignorePauseUntil = 0;
+let ignoreSeekUntil = 0;
+let lastLocalCommandAt = 0;
+
+// Subtitles & chat state
 let ccEnabled = true;
 let currentVttBlobUrl = null;
 let cachedMessages = [];
 
-// Track Firebase server clock offset so laptop & Android stay aligned
+const isAbhi = () => currentUser === "Abhi";
+
+// Keep laptop & Android timestamps aligned via Firebase server offset
 onValue(ref(db, ".info/serverTimeOffset"), (snap) => {
   serverOffset = snap.val() || 0;
 });
@@ -82,18 +119,45 @@ const nowServer = () => Date.now() + serverOffset;
 // =========================================================
 // 3. USER IDENTITY ("Pratishtha" OR "Abhi")
 // =========================================================
+function updateRoleVisibility() {
+  const abhi = isAbhi();
+  setupBtn.classList.toggle("hidden", !abhi);
+
+  if (!abhi) {
+    setupDrawer.classList.add("hidden");
+    setupBtn.classList.remove("active");
+    emptyStateText.textContent = "Waiting for Abhi to load a movie";
+  } else {
+    emptyStateText.textContent = "Paste a Tigris URL in Media to start";
+    if (!currentMediaUrl) {
+      setSetupDrawerOpen(true);
+    }
+  }
+}
+
+function bindBufferDisconnect(name) {
+  if (myBufferRef) {
+    remove(myBufferRef);
+  }
+  myBufferRef = ref(db, `buffering/${name}`);
+  onDisconnect(myBufferRef).remove();
+}
+
 function setCurrentUser(name) {
   if (!ALLOWED_USERS.includes(name)) return;
+  clearSelfBuffering(false);
+
   currentUser = name;
   localStorage.setItem("movieRoomUser", name);
 
-  // Update header badge styling
   userPillName.textContent = name;
   userPill.classList.toggle("is-pratishtha", name === "Pratishtha");
   userPill.classList.toggle("is-abhi", name === "Abhi");
 
   userModal.classList.add("hidden");
-  renderMessages(); // Re-align left/right bubbles immediately
+  bindBufferDisconnect(name);
+  updateRoleVisibility();
+  handleBufferingStateChange();
 }
 
 if (ALLOWED_USERS.includes(currentUser)) {
@@ -126,7 +190,13 @@ function formatTime(sec) {
   return h > 0 ? `${h}:${pad(m)}:${pad(r)}` : `${pad(m)}:${pad(r)}`;
 }
 
+function formatClock(ms) {
+  if (!ms) return "";
+  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+}
+
 function setSetupDrawerOpen(open) {
+  if (!isAbhi()) return;
   setupDrawer.classList.toggle("hidden", !open);
   setupBtn.classList.toggle("active", open);
 }
@@ -141,20 +211,55 @@ chatToggleBtn.addEventListener("click", () => {
   chatToggleBtn.classList.toggle("active", !isNowHidden);
 });
 
+function updateStatusBar() {
+  const activeBuffers = getActiveBufferingUsers();
+
+  if (activeBuffers.length > 0) {
+    syncDot.classList.remove("live");
+    syncDot.classList.add("buffering");
+    syncStatus.textContent = `${activeBuffers.join(" & ")} buffering…`;
+    return;
+  }
+
+  syncDot.classList.remove("buffering");
+
+  if (!currentMediaUrl) {
+    syncDot.classList.remove("live");
+    syncStatus.textContent = "Waiting for movie";
+    return;
+  }
+
+  if (!latestPlayback) {
+    syncDot.classList.remove("live");
+    syncStatus.textContent = "Movie ready";
+    return;
+  }
+
+  syncDot.classList.toggle("live", Boolean(latestPlayback.isPlaying));
+  const livePos = getLiveTargetTime();
+  syncStatus.textContent =
+    `${latestPlayback.byName} ${latestPlayback.isPlaying ? "playing" : "paused"} • ${formatTime(livePos)}`;
+}
+
 // =========================================================
-// 5. SHARED MOVIE URL SYNC
+// 5. SHARED MOVIE URL SYNC (ABHI LOADS, BOTH RECEIVE)
 // =========================================================
 function loadSharedMovie() {
+  if (!isAbhi()) return;
   const url = urlInput.value.trim();
   if (!url) return;
 
-  set(mediaRef, { url, updatedAt: nowServer() });
+  const now = nowServer();
+  remove(bufferingRef);
+  remove(heartbeatRef);
+  set(mediaRef, { url, updatedAt: now });
   set(playbackRef, {
     isPlaying: false,
     time: 0,
-    updatedAt: nowServer(),
+    updatedAt: now,
     by: clientId,
-    byName: currentUser || "Pratishtha"
+    byName: "Abhi",
+    actionId: makeActionId()
   });
 
   setSetupDrawerOpen(false);
@@ -169,75 +274,191 @@ urlInput.addEventListener("keydown", (e) => {
 onValue(mediaRef, (snap) => {
   const data = snap.val();
   if (!data || !data.url) {
-    // Keep drawer open until a movie URL is set
-    setSetupDrawerOpen(true);
+    emptyState.classList.remove("hidden");
+    if (isAbhi()) setSetupDrawerOpen(true);
+    updateStatusBar();
     return;
   }
 
+  emptyState.classList.add("hidden");
   if (data.url === currentMediaUrl) return;
+
   currentMediaUrl = data.url;
   urlInput.value = data.url;
   video.src = data.url;
   video.load();
 
-  syncStatus.textContent = "Movie ready";
-  setSetupDrawerOpen(false);
+  if (isAbhi()) setSetupDrawerOpen(false);
+  updateStatusBar();
 });
 
 // =========================================================
-// 6. PLAYBACK SYNC (DRIFT CORRECTION + LOOP GUARD)
+// 6. CORE PLAYBACK & DRIFT-FREE SYNC ENGINE
 // =========================================================
-function pushPlayback(isPlaying) {
-  if (Date.now() < suppressLocalUntil || !video.src) return;
-  set(playbackRef, {
-    isPlaying,
-    time: video.currentTime,
-    updatedAt: nowServer(),
-    by: clientId,
-    byName: currentUser || "Pratishtha"
-  });
+function programmaticPlay() {
+  ignorePlayUntil = Date.now() + 600;
+  const playPromise = video.play();
+  if (playPromise && typeof playPromise.then === "function") {
+    playPromise
+      .then(() => {
+        // Guard against a remote pause or partner buffer arriving while play() was resolving
+        if ((latestPlayback && !latestPlayback.isPlaying) || isPartnerBuffering()) {
+          programmaticPause();
+        }
+      })
+      .catch(() => {
+        showToast("Tap video or click Resync to start playback");
+      });
+  }
 }
 
+function programmaticPause() {
+  ignorePauseUntil = Date.now() + 600;
+  video.playbackRate = 1.0;
+  // Call unconditionally so any in-flight play() promise is cancelled too
+  video.pause();
+}
+
+function programmaticSeek(targetSeconds) {
+  if (!Number.isFinite(targetSeconds)) return;
+  const clamped = Math.max(0, video.duration ? Math.min(targetSeconds, video.duration - 0.1) : targetSeconds);
+  ignoreSeekUntil = Date.now() + 700;
+  video.currentTime = clamped;
+}
+
+// Compute the true live timestamp using the leader's fresh heartbeat when available
+function getLiveTargetTime() {
+  if (!latestPlayback) return video.currentTime || 0;
+  if (!latestPlayback.isPlaying) return latestPlayback.time || 0;
+
+  const now = nowServer();
+  const useHeartbeat =
+    latestHeartbeat &&
+    latestHeartbeat.by === latestPlayback.by &&
+    latestHeartbeat.at >= latestPlayback.updatedAt &&
+    now - latestHeartbeat.at < 10000;
+
+  const anchorTime = useHeartbeat ? latestHeartbeat.time : latestPlayback.time;
+  const anchorAt = useHeartbeat ? latestHeartbeat.at : latestPlayback.updatedAt;
+  const elapsed = Math.max(0, (now - anchorAt) / 1000);
+  return anchorTime + elapsed;
+}
+
+function pushPlayback(isPlaying, customTime) {
+  if (!video.src) return;
+  const now = nowServer();
+  const actionId = makeActionId();
+  const payload = {
+    isPlaying,
+    time: typeof customTime === "number" ? customTime : video.currentTime,
+    updatedAt: now,
+    by: clientId,
+    byName: currentUser || "Abhi",
+    actionId
+  };
+
+  lastLocalCommandAt = Date.now();
+  lastAppliedActionId = actionId;
+  latestPlayback = payload;
+
+  set(playbackRef, payload);
+
+  if (isPlaying) {
+    set(heartbeatRef, {
+      time: payload.time,
+      at: now,
+      by: clientId,
+      byName: payload.byName
+    });
+  }
+
+  updateStatusBar();
+}
+
+// Local video controls -> broadcast to partner
 video.addEventListener("play", () => {
-  syncDot.classList.add("live");
+  if (Date.now() < ignorePlayUntil) return;
+
+  // Don't resume over a partner who is actively buffering
+  if (isPartnerBuffering()) {
+    programmaticPause();
+    showToast(`Waiting for ${getBufferingPartnerName()} to finish buffering…`);
+    return;
+  }
+
+  video.playbackRate = 1.0;
   pushPlayback(true);
 });
 
 video.addEventListener("pause", () => {
-  syncDot.classList.remove("live");
-  // Ignore temporary pause events triggered during scrubbing
-  if (!video.seeking) pushPlayback(false);
+  if (Date.now() < ignorePauseUntil) return;
+
+  // If pausing while we were buffering, cancel the buffer lock and pause both
+  if (isSelfBuffering) {
+    clearSelfBuffering(false);
+  }
+
+  if (!video.seeking) {
+    video.playbackRate = 1.0;
+    pushPlayback(false);
+    return;
+  }
+
+  // Fallback for Android Chrome where pause & seek can overlap briefly
+  setTimeout(() => {
+    if (video.paused && !video.seeking && Date.now() >= ignorePauseUntil && latestPlayback?.isPlaying) {
+      video.playbackRate = 1.0;
+      pushPlayback(false);
+    }
+  }, 180);
 });
 
-video.addEventListener("seeked", () => pushPlayback(!video.paused));
+video.addEventListener("seeked", () => {
+  if (Date.now() < ignoreSeekUntil) return;
+  video.playbackRate = 1.0;
+  pushPlayback(!video.paused);
+});
 
-function applyRemotePlayback(state, force) {
+function applyRemotePlayback(state, forceSeek) {
   if (!state || !video.src) return;
 
-  // Prevent local event listeners from echoing this remote update back
-  suppressLocalUntil = Date.now() + 900;
-
-  const elapsed = state.isPlaying
-    ? Math.max(0, (nowServer() - state.updatedAt) / 1000)
-    : 0;
-  const targetTime = state.time + elapsed;
-  const drift = Math.abs(video.currentTime - targetTime);
-
-  if (force || drift > 0.7) {
-    video.currentTime = targetTime;
+  if (!state.isPlaying) {
+    // Unconditional pause + exact timestamp snap
+    pausedForPartnerBuffer = false;
+    clearSelfBuffering(false);
+    programmaticPause();
+    if (Math.abs(video.currentTime - state.time) > 0.35 || forceSeek) {
+      programmaticSeek(state.time);
+    }
+    updateStatusBar();
+    return;
   }
 
-  if (state.isPlaying && video.paused) {
-    video.play().catch(() => {
-      showToast("Tap video or hit Resync to start playback");
-    });
-  } else if (!state.isPlaying && !video.paused) {
-    video.pause();
+  // Room wants to play
+  const targetTime = forceSeek
+    ? getLiveTargetTime()
+    : state.time + Math.max(0, (nowServer() - state.updatedAt) / 1000);
+
+  if (isPartnerBuffering()) {
+    pausedForPartnerBuffer = true;
+    programmaticPause();
+    if (Math.abs(video.currentTime - targetTime) > 0.5 || forceSeek) {
+      programmaticSeek(targetTime);
+    }
+    updateStatusBar();
+    return;
   }
 
-  syncDot.classList.toggle("live", Boolean(state.isPlaying));
-  syncStatus.textContent =
-    `${state.byName} ${state.isPlaying ? "playing" : "paused"} • ${formatTime(targetTime)}`;
+  pausedForPartnerBuffer = false;
+  if (forceSeek || Math.abs(video.currentTime - targetTime) > 0.45) {
+    programmaticSeek(targetTime);
+  }
+
+  video.playbackRate = 1.0;
+  if (video.paused) {
+    programmaticPlay();
+  }
+  updateStatusBar();
 }
 
 onValue(playbackRef, (snap) => {
@@ -245,29 +466,224 @@ onValue(playbackRef, (snap) => {
   if (!state) return;
   latestPlayback = state;
 
-  // Update status bar even for our own actions
-  syncDot.classList.toggle("live", Boolean(state.isPlaying));
-  syncStatus.textContent =
-    `${state.byName} ${state.isPlaying ? "playing" : "paused"} • ${formatTime(state.time)}`;
+  if (state.by === clientId || state.actionId === lastAppliedActionId) {
+    updateStatusBar();
+    return;
+  }
 
-  if (state.by === clientId) return;
-  applyRemotePlayback(state, false);
+  lastAppliedActionId = state.actionId;
+  if (video.readyState >= 1) {
+    applyRemotePlayback(state, false);
+  } else {
+    updateStatusBar();
+  }
 });
 
-// Auto-sync if a device joins mid-movie
+onValue(heartbeatRef, (snap) => {
+  const hb = snap.val();
+  if (!hb) return;
+  latestHeartbeat = hb;
+});
+
 video.addEventListener("loadedmetadata", () => {
-  if (latestPlayback) applyRemotePlayback(latestPlayback, true);
+  if (latestPlayback) {
+    applyRemotePlayback(latestPlayback, true);
+  }
   updateCaptionVisibility();
 });
 
 resyncBtn.addEventListener("click", () => {
-  if (!latestPlayback) return showToast("Nothing to sync yet");
+  if (!latestPlayback || !video.src) return showToast("Nothing to sync yet");
+  video.playbackRate = 1.0;
   applyRemotePlayback(latestPlayback, true);
-  showToast("Synced");
+  showToast("Synced to live timestamp");
 });
 
 // =========================================================
-// 7. .SRT -> .VTT CONVERSION & SHARED SUBTITLES
+// 7. LEADER HEARTBEAT (2s) + CONTINUOUS DRIFT CORRECTION (1s)
+// =========================================================
+setInterval(() => {
+  if (!video.src || !latestPlayback) return;
+
+  const isLeader = latestPlayback.by === clientId;
+
+  // Leader publishes exact currentTime while smoothly playing
+  if (
+    isLeader &&
+    latestPlayback.isPlaying &&
+    !video.paused &&
+    !video.seeking &&
+    video.readyState >= 3 &&
+    !isSelfBuffering &&
+    !isPartnerBuffering()
+  ) {
+    set(heartbeatRef, {
+      time: video.currentTime,
+      at: nowServer(),
+      by: clientId,
+      byName: currentUser || latestPlayback.byName
+    });
+  }
+}, 2000);
+
+setInterval(() => {
+  if (!video.src || !latestPlayback || video.readyState < 2) return;
+
+  // 1) Guarantee paused room never runs away on either device
+  if (!latestPlayback.isPlaying) {
+    if (!video.paused && Date.now() - lastLocalCommandAt > 900) {
+      programmaticPause();
+    }
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
+
+  // 2) Respect active partner buffering (also handles stale buffer expiry)
+  handleBufferingStateChange();
+  if (pausedForPartnerBuffer || isSelfBuffering) {
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
+
+  // 3) Follower continuously closes any drift against leader's live heartbeat
+  const isLeader = latestPlayback.by === clientId;
+  if (!isLeader && !video.paused && !video.seeking) {
+    const targetTime = getLiveTargetTime();
+    const diff = targetTime - video.currentTime; // >0 behind, <0 ahead
+    const absDiff = Math.abs(diff);
+
+    if (absDiff > 1.2) {
+      // Large drift -> snap cleanly
+      video.playbackRate = 1.0;
+      programmaticSeek(targetTime);
+    } else if (absDiff > 0.25) {
+      // Subtle drift -> smoothly catch up without a jarring jump
+      const nudge = Math.min(0.1, absDiff * 0.12);
+      video.playbackRate = diff > 0 ? 1 + nudge : 1 - nudge;
+    } else if (absDiff < 0.08 && video.playbackRate !== 1.0) {
+      video.playbackRate = 1.0;
+    }
+  }
+
+  updateStatusBar();
+}, 1000);
+
+// =========================================================
+// 8. TWO-WAY BUFFERING COORDINATION
+// =========================================================
+const BUFFER_STALE_MS = 12000;
+
+function getActiveBufferingUsers() {
+  const now = nowServer();
+  return Object.entries(bufferingMap)
+    .filter(([, info]) => info && now - info.at < BUFFER_STALE_MS)
+    .map(([user]) => user);
+}
+
+function getBufferingPartnerName() {
+  const others = getActiveBufferingUsers().filter((u) => u !== currentUser);
+  return others[0] || "";
+}
+
+function isPartnerBuffering() {
+  return Boolean(getBufferingPartnerName());
+}
+
+function startSelfBuffering() {
+  if (!currentUser || !myBufferRef || isSelfBuffering) return;
+  isSelfBuffering = true;
+
+  const writeLock = () => {
+    set(myBufferRef, {
+      at: nowServer(),
+      time: video.currentTime,
+      clientId
+    });
+  };
+
+  writeLock();
+  clearInterval(bufferKeepaliveTimer);
+  bufferKeepaliveTimer = setInterval(writeLock, 4000);
+  updateStatusBar();
+}
+
+function clearSelfBuffering(shouldReanchorPlayback) {
+  clearTimeout(bufferReportTimer);
+  clearInterval(bufferKeepaliveTimer);
+  bufferReportTimer = null;
+  bufferKeepaliveTimer = null;
+
+  const wasBuffering = isSelfBuffering;
+  isSelfBuffering = false;
+
+  if (myBufferRef) {
+    remove(myBufferRef);
+  }
+
+  // Re-anchor shared playback to our exact resume frame so partner joins cleanly
+  if (wasBuffering && shouldReanchorPlayback && latestPlayback?.isPlaying && !isPartnerBuffering()) {
+    pushPlayback(true, video.currentTime);
+  }
+  updateStatusBar();
+}
+
+// Debounce 600ms so tiny instant seeks don't pause the partner unnecessarily
+video.addEventListener("waiting", () => {
+  if (!latestPlayback?.isPlaying || video.paused || pausedForPartnerBuffer) return;
+  if (bufferReportTimer || isSelfBuffering) return;
+
+  bufferReportTimer = setTimeout(() => {
+    bufferReportTimer = null;
+    if (latestPlayback?.isPlaying && !video.paused && !pausedForPartnerBuffer && video.readyState < 3) {
+      startSelfBuffering();
+    }
+  }, 600);
+});
+
+video.addEventListener("playing", () => {
+  if (isSelfBuffering || bufferReportTimer) {
+    clearSelfBuffering(true);
+  }
+});
+
+video.addEventListener("canplay", () => {
+  if ((isSelfBuffering || bufferReportTimer) && video.readyState >= 3) {
+    clearSelfBuffering(true);
+  }
+});
+
+function handleBufferingStateChange() {
+  const partnerName = getBufferingPartnerName();
+
+  if (partnerName && latestPlayback?.isPlaying) {
+    bufferBannerText.textContent = `Waiting for ${partnerName} to buffer…`;
+    bufferBanner.classList.remove("hidden");
+
+    if (!pausedForPartnerBuffer) {
+      pausedForPartnerBuffer = true;
+      programmaticPause();
+    }
+  } else {
+    bufferBanner.classList.add("hidden");
+
+    if (pausedForPartnerBuffer) {
+      pausedForPartnerBuffer = false;
+      if (latestPlayback?.isPlaying && video.paused) {
+        programmaticPlay();
+      }
+    }
+  }
+
+  updateStatusBar();
+}
+
+onValue(bufferingRef, (snap) => {
+  bufferingMap = snap.val() || {};
+  handleBufferingStateChange();
+});
+
+// =========================================================
+// 9. .SRT -> .VTT CONVERSION & SHARED SUBTITLES
 // =========================================================
 function srtToVtt(srtText) {
   const cleaned = srtText
@@ -317,6 +733,7 @@ function renderSubtitles(vttText, fileName) {
 }
 
 srtInput.addEventListener("change", async (e) => {
+  if (!isAbhi()) return;
   const file = e.target.files?.[0];
   if (!file) return;
 
@@ -336,6 +753,7 @@ srtInput.addEventListener("change", async (e) => {
 });
 
 clearSubBtn.addEventListener("click", () => {
+  if (!isAbhi()) return;
   remove(subtitlesRef);
   showToast("Subtitles cleared");
 });
@@ -351,48 +769,100 @@ onValue(subtitlesRef, (snap) => {
 });
 
 // =========================================================
-// 8. LIVE CHAT
+// 10. DISCORD-STYLE SINGLE-SIDED LIVE CHAT
 // =========================================================
-function renderMessages() {
-  const wasNearBottom =
-    messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 60;
+const GROUP_WINDOW_MS = 5 * 60 * 1000; // Group consecutive messages within 5 min
+
+function isNearBottom() {
+  return messagesEl.scrollHeight - messagesEl.scrollTop - messagesEl.clientHeight < 64;
+}
+
+function scrollToBottom() {
+  messagesEl.scrollTop = messagesEl.scrollHeight;
+  newMsgBtn.classList.add("hidden");
+}
+
+messagesEl.addEventListener("scroll", () => {
+  if (isNearBottom()) {
+    newMsgBtn.classList.add("hidden");
+  }
+});
+
+newMsgBtn.addEventListener("click", scrollToBottom);
+
+function renderMessages(shouldNotifyIfScrolledUp) {
+  const stickToBottom = isNearBottom();
+  const prevCount = messagesEl.childElementCount;
 
   messagesEl.innerHTML = "";
 
+  let prevSender = null;
+  let prevTime = 0;
+
   cachedMessages.forEach((m) => {
     const senderName = ALLOWED_USERS.includes(m.name) ? m.name : "Abhi";
-    const isOwn = senderName === currentUser;
+    const msgTime = m.at || 0;
+    const isGrouped =
+      senderName === prevSender &&
+      msgTime - prevTime < GROUP_WINDOW_MS;
 
-    const item = document.createElement("div");
-    item.className = [
-      "msg",
-      isOwn ? "own" : "partner",
-      senderName === "Pratishtha" ? "from-pratishtha" : "from-abhi"
+    prevSender = senderName;
+    prevTime = msgTime;
+
+    const row = document.createElement("div");
+    row.className = [
+      "msg-row",
+      senderName === "Pratishtha" ? "from-pratishtha" : "from-abhi",
+      isGrouped ? "grouped" : "group-start"
     ].join(" ");
 
-    const meta = document.createElement("div");
-    meta.className = "msg-meta";
+    const gutter = document.createElement("div");
+    gutter.className = "msg-gutter";
 
-    const sender = document.createElement("span");
-    sender.className = "msg-sender";
-    sender.textContent = senderName;
+    if (isGrouped) {
+      const miniTime = document.createElement("span");
+      miniTime.className = "msg-mini-time";
+      miniTime.textContent = formatClock(msgTime);
+      gutter.appendChild(miniTime);
+    } else {
+      const avatar = document.createElement("div");
+      avatar.className = "msg-avatar";
+      avatar.textContent = senderName.charAt(0);
+      gutter.appendChild(avatar);
+    }
 
-    const time = document.createElement("span");
-    time.textContent = m.at
-      ? new Date(m.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })
-      : "";
+    const content = document.createElement("div");
+    content.className = "msg-content";
 
-    meta.append(sender, time);
+    if (!isGrouped) {
+      const header = document.createElement("div");
+      header.className = "msg-header";
+
+      const senderEl = document.createElement("span");
+      senderEl.className = "msg-sender";
+      senderEl.textContent = senderName;
+
+      const timeEl = document.createElement("span");
+      timeEl.className = "msg-time";
+      timeEl.textContent = formatClock(msgTime);
+
+      header.append(senderEl, timeEl);
+      content.appendChild(header);
+    }
 
     const body = document.createElement("div");
+    body.className = "msg-body";
     body.textContent = m.text || "";
 
-    item.append(meta, body);
-    messagesEl.appendChild(item);
+    content.appendChild(body);
+    row.append(gutter, content);
+    messagesEl.appendChild(row);
   });
 
-  if (wasNearBottom) {
-    messagesEl.scrollTop = messagesEl.scrollHeight;
+  if (stickToBottom) {
+    scrollToBottom();
+  } else if (shouldNotifyIfScrolledUp && cachedMessages.length > prevCount) {
+    newMsgBtn.classList.remove("hidden");
   }
 }
 
@@ -413,7 +883,7 @@ chatForm.addEventListener("submit", (e) => {
   });
 
   chatInput.value = "";
-  messagesEl.scrollTop = messagesEl.scrollHeight;
+  scrollToBottom();
 });
 
 clearChatBtn.addEventListener("click", () => {
@@ -422,12 +892,13 @@ clearChatBtn.addEventListener("click", () => {
   }
 });
 
-onValue(query(chatRef, limitToLast(120)), (snap) => {
+onValue(query(chatRef, limitToLast(150)), (snap) => {
   const next = [];
   snap.forEach((child) => {
     const val = child.val();
     if (val) next.push(val);
   });
+  const hadMessages = cachedMessages.length > 0;
   cachedMessages = next;
-  renderMessages();
+  renderMessages(hadMessages);
 });
