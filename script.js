@@ -32,6 +32,7 @@ const mediaRef = ref(db, "media");
 const playbackRef = ref(db, "playback");
 const heartbeatRef = ref(db, "heartbeat");
 const bufferingRef = ref(db, "buffering");
+const presenceRef = ref(db, "presence");
 const subtitlesRef = ref(db, "subtitles");
 const ccRef = ref(db, "cc");
 const chatRef = ref(db, "chat");
@@ -75,6 +76,8 @@ const newMsgBtn = document.getElementById("new-msg-btn");
 const chatForm = document.getElementById("chat-form");
 const chatInput = document.getElementById("chat-input");
 const clearChatBtn = document.getElementById("clear-chat-btn");
+const partnerPresence = document.getElementById("partner-presence");
+const partnerPresenceText = document.getElementById("partner-presence-text");
 
 // Keep audio pitch natural during subtle 0.90x-1.10x drift catch-up
 video.preservesPitch = true;
@@ -97,6 +100,10 @@ let pausedForPartnerBuffer = false;
 let bufferReportTimer = null;
 let bufferKeepaliveTimer = null;
 let myBufferRef = null;
+// Presence tracking state
+let isDbConnected = false;
+let presenceMap = {};
+let myPresenceRef = null;
 
 // Separate suppression windows so remote play never blocks a real user pause
 let ignorePlayUntil = 0;
@@ -146,6 +153,74 @@ function bindBufferDisconnect(name) {
   onDisconnect(myBufferRef).remove();
 }
 
+function getPartnerName() {
+  if (currentUser === "Abhi") return "Pratishtha";
+  if (currentUser === "Pratishtha") return "Abhi";
+  return "";
+}
+
+function clearOwnPresence() {
+  if (!myPresenceRef) return;
+  const oldRef = myPresenceRef;
+  myPresenceRef = null;
+  // Cancel server disconnect hook and immediately remove old profile's session
+  onDisconnect(oldRef).cancel().catch(() => {});
+  remove(oldRef).catch(() => {});
+}
+
+function syncOwnPresence() {
+  if (!ALLOWED_USERS.includes(currentUser) || !isDbConnected) return;
+
+  // Store per-tab clientId so refreshing or closing a duplicate tab doesn't flicker offline
+  const nextRef = ref(db, `presence/${currentUser}/${clientId}`);
+  if (myPresenceRef && myPresenceRef.toString() !== nextRef.toString()) {
+    clearOwnPresence();
+  }
+
+  myPresenceRef = nextRef;
+  onDisconnect(nextRef)
+    .remove()
+    .then(() => {
+      // Only write online if this profile is still active and connected
+      if (myPresenceRef === nextRef && isDbConnected) {
+        set(nextRef, { online: true, at: nowServer() });
+      }
+    })
+    .catch(() => {});
+}
+
+function updatePartnerPresenceUI() {
+  const partner = getPartnerName();
+  if (!partner) {
+    partnerPresence.classList.add("hidden");
+    return;
+  }
+
+  // Partner is online if they have at least one active session under their name
+  const partnerSessions = presenceMap[partner];
+  const isOnline = Boolean(partnerSessions && Object.keys(partnerSessions).length > 0);
+
+  partnerPresence.classList.remove("hidden");
+  partnerPresence.classList.toggle("online", isOnline);
+  partnerPresenceText.textContent = isOnline
+    ? `${partner} • Online`
+    : `${partner} • Offline`;
+}
+
+// Re-register presence automatically on initial connect and after Wi-Fi drops
+onValue(ref(db, ".info/connected"), (snap) => {
+  isDbConnected = Boolean(snap.val());
+  if (isDbConnected && ALLOWED_USERS.includes(currentUser)) {
+    syncOwnPresence();
+  }
+});
+
+// Watch both users' presence in real time
+onValue(presenceRef, (snap) => {
+  presenceMap = snap.val() || {};
+  updatePartnerPresenceUI();
+});
+
 function setCurrentUser(name) {
   if (!ALLOWED_USERS.includes(name)) return;
   clearSelfBuffering(false);
@@ -161,6 +236,8 @@ function setCurrentUser(name) {
   bindBufferDisconnect(name);
   updateRoleVisibility();
   handleBufferingStateChange();
+  syncOwnPresence();         // <-- add this
+  updatePartnerPresenceUI(); // <-- add this
 }
 
 if (ALLOWED_USERS.includes(currentUser)) {
