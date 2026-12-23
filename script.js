@@ -33,6 +33,8 @@ const playbackRef = ref(db, "playback");
 const heartbeatRef = ref(db, "heartbeat");
 const bufferingRef = ref(db, "buffering");
 const subtitlesRef = ref(db, "subtitles");
+const ccRef = ref(db, "cc");
+const chatRef = ref(db, "chat");
 const chatRef = ref(db, "chat");
 
 // =========================================================
@@ -105,6 +107,8 @@ let lastLocalCommandAt = 0;
 
 // Subtitles & chat state
 let ccEnabled = true;
+let hasInitialCcSync = false;
+let ignoreTrackChangeUntil = 0;
 let currentVttBlobUrl = null;
 let cachedMessages = [];
 
@@ -192,7 +196,10 @@ function formatTime(sec) {
 
 function formatClock(ms) {
   if (!ms) return "";
-  return new Date(ms).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" });
+  const d = new Date(ms);
+  const hh = String(d.getHours()).padStart(2, "0");
+  const mm = String(d.getMinutes()).padStart(2, "0");
+  return `${hh}:${mm}`;
 }
 
 function setSetupDrawerOpen(open) {
@@ -683,7 +690,7 @@ onValue(bufferingRef, (snap) => {
 });
 
 // =========================================================
-// 9. .SRT -> .VTT CONVERSION & SHARED SUBTITLES
+// 9. .SRT -> .VTT CONVERSION & SYNCED SUBTITLES
 // =========================================================
 function srtToVtt(srtText) {
   const cleaned = srtText
@@ -697,13 +704,25 @@ function srtToVtt(srtText) {
 }
 
 function updateCaptionVisibility() {
+  // Guard so our own mode update doesn't re-trigger the native textTracks listener
+  ignoreTrackChangeUntil = Date.now() + 500;
   for (const track of video.textTracks) {
     track.mode = ccEnabled ? "showing" : "hidden";
   }
   ccBtn.classList.toggle("active", ccEnabled);
 }
 
+function pushCcState(enabled) {
+  set(ccRef, {
+    enabled: Boolean(enabled),
+    by: clientId,
+    byName: currentUser || "Abhi",
+    updatedAt: nowServer()
+  });
+}
+
 function renderSubtitles(vttText, fileName) {
+  ignoreTrackChangeUntil = Date.now() + 800;
   video.querySelectorAll("track").forEach((el) => el.remove());
 
   if (currentVttBlobUrl) {
@@ -725,7 +744,10 @@ function renderSubtitles(vttText, fileName) {
   track.label = fileName || "Subtitles";
   track.srclang = "en";
   track.src = currentVttBlobUrl;
-  track.default = true;
+  track.default = ccEnabled;
+
+  // Re-apply synced visibility once the browser finishes parsing the VTT track
+  track.addEventListener("load", updateCaptionVisibility);
   video.appendChild(track);
 
   subStatus.textContent = fileName || "Subtitles loaded";
@@ -748,6 +770,11 @@ srtInput.addEventListener("change", async (e) => {
     updatedAt: nowServer()
   });
 
+  // Turn captions on for both when a fresh subtitle file is uploaded
+  ccEnabled = true;
+  updateCaptionVisibility();
+  pushCcState(true);
+
   srtInput.value = "";
   showToast(`Loaded ${file.name}`);
 });
@@ -761,6 +788,37 @@ clearSubBtn.addEventListener("click", () => {
 ccBtn.addEventListener("click", () => {
   ccEnabled = !ccEnabled;
   updateCaptionVisibility();
+  pushCcState(ccEnabled);
+});
+
+// Sync if either user toggles captions via the browser's built-in video menu
+video.textTracks.addEventListener("change", () => {
+  if (Date.now() < ignoreTrackChangeUntil) return;
+  if (video.textTracks.length === 0) return;
+
+  const anyShowing = Array.from(video.textTracks).some((t) => t.mode === "showing");
+  if (anyShowing !== ccEnabled) {
+    ccEnabled = anyShowing;
+    ccBtn.classList.toggle("active", ccEnabled);
+    pushCcState(ccEnabled);
+  }
+});
+
+onValue(ccRef, (snap) => {
+  const data = snap.val();
+  const isInitial = !hasInitialCcSync;
+  hasInitialCcSync = true;
+
+  if (!data || typeof data.enabled !== "boolean") return;
+
+  const changed = data.enabled !== ccEnabled;
+  ccEnabled = data.enabled;
+  updateCaptionVisibility();
+
+  // Only show a toast when the partner changes it live (not on initial page load)
+  if (!isInitial && changed && data.by !== clientId) {
+    showToast(`${data.byName || "Partner"} turned subtitles ${ccEnabled ? "on" : "off"}`);
+  }
 });
 
 onValue(subtitlesRef, (snap) => {
