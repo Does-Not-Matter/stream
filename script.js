@@ -121,6 +121,8 @@ let ignorePlayUntil = 0;
 let ignorePauseUntil = 0;
 let ignoreSeekUntil = 0;
 let lastLocalCommandAt = 0;
+let lastAutoSeekAt = 0;
+let selfBufferStartedAt = 0;
 
 // Subtitles & chat state
 let ccEnabled = true;
@@ -703,6 +705,9 @@ video.addEventListener("play", () => {
     return;
   }
 
+  if (isSelfBuffering || bufferReportTimer) {
+    clearSelfBuffering(false);
+  }
   video.playbackRate = 1.0;
   pushPlayback(true);
 });
@@ -898,6 +903,17 @@ setInterval(() => {
   }
 }, 2000);
 
+// Seconds of contiguous video currently buffered ahead of currentTime
+function getBufferedAhead() {
+  const t = video.currentTime;
+  for (let i = 0; i < video.buffered.length; i++) {
+    if (video.buffered.start(i) <= t + 0.25 && video.buffered.end(i) >= t) {
+      return video.buffered.end(i) - t;
+    }
+  }
+  return 0;
+}
+
 setInterval(() => {
   if (!video.src || !latestPlayback || video.readyState < 2) return;
 
@@ -917,29 +933,40 @@ setInterval(() => {
     return;
   }
 
-  // 2) Respect active partner buffering (also handles stale buffer expiry)
+  // 2) Respect active buffering and check if our own 4s buffer cushion is ready
   handleBufferingStateChange();
-  if (pausedForPartnerBuffer || isSelfBuffering) {
+  if (isSelfBuffering) {
+    checkSelfBufferReady();
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
+  if (pausedForPartnerBuffer) {
     if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
     return;
   }
 
-  // 3) Follower continuously closes any drift against leader's live heartbeat
+  // 3) Follower closes drift gently without wiping Android's mobile buffer
   const isLeader = latestPlayback.by === clientId;
   if (!isLeader && !video.paused && !video.seeking) {
     const targetTime = getLiveTargetTime();
     const diff = targetTime - video.currentTime; // >0 behind, <0 ahead
     const absDiff = Math.abs(diff);
+    const bufferedAhead = getBufferedAhead();
 
-    if (absDiff > 1.2) {
-      // Large drift -> snap cleanly
+    if (absDiff > 2.5 && Date.now() - lastAutoSeekAt > 12000) {
+      // Only hard-seek on a real >2.5s gap, with a 12s cooldown
+      lastAutoSeekAt = Date.now();
       video.playbackRate = 1.0;
       programmaticSeek(targetTime);
-    } else if (absDiff > 0.25) {
-      // Subtle drift -> smoothly catch up without a jarring jump
-      const nudge = Math.min(0.1, absDiff * 0.12);
-      video.playbackRate = diff > 0 ? 1 + nudge : 1 - nudge;
-    } else if (absDiff < 0.08 && video.playbackRate !== 1.0) {
+    } else if (absDiff > 0.35) {
+      // Never speed up (>1x) when buffer is thin, or it drains and triggers a stall
+      if (diff > 0 && bufferedAhead < 5) {
+        video.playbackRate = 1.0;
+      } else {
+        const nudge = Math.min(0.06, absDiff * 0.08);
+        video.playbackRate = diff > 0 ? 1 + nudge : 1 - nudge;
+      }
+    } else if (absDiff < 0.12 && video.playbackRate !== 1.0) {
       video.playbackRate = 1.0;
     }
   }
@@ -948,9 +975,10 @@ setInterval(() => {
 }, 1000);
 
 // =========================================================
-// 8. TWO-WAY BUFFERING COORDINATION
+// 8. TWO-WAY BUFFERING COORDINATION (WITH MOBILE CUSHION)
 // =========================================================
 const BUFFER_STALE_MS = 12000;
+const MIN_RESUME_BUFFER_SEC = 4; // Build 4s ahead (~880 KB) before resuming
 
 function getActiveBufferingUsers() {
   const now = nowServer();
@@ -971,6 +999,10 @@ function isPartnerBuffering() {
 function startSelfBuffering() {
   if (!currentUser || !myBufferRef || isSelfBuffering) return;
   isSelfBuffering = true;
+  selfBufferStartedAt = Date.now();
+
+  // Hold locally while the buffer fills so Android doesn't stutter-play 0.3s at a time
+  programmaticPause();
 
   const writeLock = () => {
     set(myBufferRef, {
@@ -994,40 +1026,73 @@ function clearSelfBuffering(shouldReanchorPlayback) {
 
   const wasBuffering = isSelfBuffering;
   isSelfBuffering = false;
+  selfBufferStartedAt = 0;
 
   if (myBufferRef) {
     remove(myBufferRef);
   }
 
-  // Re-anchor shared playback to our exact resume frame so partner joins cleanly
-  if (wasBuffering && shouldReanchorPlayback && latestPlayback?.isPlaying && !isPartnerBuffering()) {
+  // Re-anchor shared playback to our exact resume frame and restart both together
+  if (
+    wasBuffering &&
+    shouldReanchorPlayback &&
+    latestPlayback?.isPlaying &&
+    !isPartnerBuffering() &&
+    areBothOnline()
+  ) {
     pushPlayback(true, video.currentTime);
+    if (video.paused) {
+      programmaticPlay(video.currentTime);
+    }
   }
   updateStatusBar();
 }
 
-// Debounce 600ms so tiny instant seeks don't pause the partner unnecessarily
+function checkSelfBufferReady() {
+  if (!isSelfBuffering || !latestPlayback?.isPlaying) return;
+
+  const ahead = getBufferedAhead();
+  const nearEnd =
+    Number.isFinite(video.duration) &&
+    video.duration - video.currentTime < MIN_RESUME_BUFFER_SEC + 1;
+  // Safety cap so Android never stalls waiting if it caps paused prefetching
+  const waitedEnough =
+    Date.now() - selfBufferStartedAt > 4500 && video.readyState >= 3;
+
+  if (ahead >= MIN_RESUME_BUFFER_SEC || video.readyState === 4 || nearEnd || waitedEnough) {
+    clearSelfBuffering(true);
+  }
+}
+
+// Debounce 900ms so brief decoder hiccups don't pause the partner unnecessarily
 video.addEventListener("waiting", () => {
   if (!latestPlayback?.isPlaying || video.paused || pausedForPartnerBuffer) return;
   if (bufferReportTimer || isSelfBuffering) return;
 
   bufferReportTimer = setTimeout(() => {
     bufferReportTimer = null;
-    if (latestPlayback?.isPlaying && !video.paused && !pausedForPartnerBuffer && video.readyState < 3) {
+    if (
+      latestPlayback?.isPlaying &&
+      !video.paused &&
+      !pausedForPartnerBuffer &&
+      video.readyState < 3
+    ) {
       startSelfBuffering();
     }
-  }, 600);
+  }, 900);
 });
+
+video.addEventListener("progress", checkSelfBufferReady);
+video.addEventListener("canplay", checkSelfBufferReady);
+video.addEventListener("canplaythrough", checkSelfBufferReady);
 
 video.addEventListener("playing", () => {
-  hideUnlockOverlay(); // Always clear the overlay once video actually starts playing
-  if (isSelfBuffering || bufferReportTimer) {
-    clearSelfBuffering(true);
+  hideUnlockOverlay();
+  if (bufferReportTimer) {
+    clearTimeout(bufferReportTimer);
+    bufferReportTimer = null;
   }
-});
-
-video.addEventListener("canplay", () => {
-  if ((isSelfBuffering || bufferReportTimer) && video.readyState >= 3) {
+  if (isSelfBuffering) {
     clearSelfBuffering(true);
   }
 });
