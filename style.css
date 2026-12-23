@@ -703,12 +703,14 @@ video::cue {
   padding: 10px 12px 12px;
   border-top: 1px solid var(--border);
   background: var(--surface);
+  width: 100%;
 }
 
 .chat-input-box {
   display: flex;
   align-items: center;
   gap: 6px;
+  width: 100%;
   background: var(--surface-elevated);
   border: 1px solid var(--border);
   border-radius: 10px;
@@ -721,7 +723,9 @@ video::cue {
 }
 
 .chat-input-box input {
-  flex: 1;
+  flex: 1 1 auto;
+  min-width: 0;
+  width: 100%;
   background: transparent;
   border: none;
   outline: none;
