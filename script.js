@@ -69,6 +69,8 @@ const emptyState = document.getElementById("empty-state");
 const emptyStateText = document.getElementById("empty-state-text");
 const bufferBanner = document.getElementById("buffer-banner");
 const bufferBannerText = document.getElementById("buffer-banner-text");
+const unlockOverlay = document.getElementById("unlock-overlay");
+const unlockOverlayText = document.getElementById("unlock-overlay-text");
 const toastEl = document.getElementById("toast");
 
 const chatPanel = document.getElementById("chat-panel");
@@ -182,6 +184,7 @@ function enforceOnlinePlaybackRule(showOfflineToast = false) {
   updateStatusBar();
 
   if (areBothOnline()) return;
+  hideUnlockOverlay();
 
   const wasPlayingLocally = !video.paused;
   const roomWasPlaying = Boolean(latestPlayback?.isPlaying);
@@ -325,6 +328,9 @@ userPill.addEventListener("click", () => userModal.classList.remove("hidden"));
 // 4. UI HELPERS & PANEL TOGGLES
 // =========================================================
 let toastTimer = null;
+function hideUnlockOverlay() {
+  unlockOverlay.classList.add("hidden");
+}
 function showToast(text) {
   toastEl.textContent = text;
   toastEl.classList.add("show");
@@ -427,6 +433,13 @@ function updateStatusBar() {
     return;
   }
 
+  if (!latestPlayback.isPlaying && latestPlayback.reason === "autoplay") {
+    syncDot.classList.remove("live");
+    syncDot.classList.add("buffering");
+    syncStatus.textContent = `Waiting for ${latestPlayback.byName} to tap play`;
+    return;
+  }
+
   syncDot.classList.toggle("live", Boolean(latestPlayback.isPlaying));
   const livePos = getLiveTargetTime();
   syncStatus.textContent =
@@ -450,6 +463,7 @@ function resetLocalVideo() {
   video.load(); // Clears the last video frame from the player
 
   emptyState.classList.remove("hidden");
+  hideUnlockOverlay(); // Ensure unlock prompt doesn't linger after clearing the link
   updatePlayerBanner();
   updateStatusBar();
 }
@@ -516,6 +530,7 @@ onValue(mediaRef, (snap) => {
   urlInput.value = data.url;
   video.src = data.url;
   video.load();
+  hideUnlockOverlay();
 
   if (isAbhi()) setSetupDrawerOpen(false);
   updatePlayerBanner();
@@ -525,7 +540,7 @@ onValue(mediaRef, (snap) => {
 // =========================================================
 // 6. CORE PLAYBACK & DRIFT-FREE SYNC ENGINE
 // =========================================================
-function programmaticPlay() {
+function programmaticPlay(targetTime) {
   if (!areBothOnline()) {
     programmaticPause();
     return;
@@ -536,6 +551,7 @@ function programmaticPlay() {
   if (playPromise && typeof playPromise.then === "function") {
     playPromise
       .then(() => {
+        hideUnlockOverlay();
         // Guard against a remote pause, partner buffer, or disconnect arriving mid-promise
         if (
           (latestPlayback && !latestPlayback.isPlaying) ||
@@ -545,8 +561,23 @@ function programmaticPlay() {
           programmaticPause();
         }
       })
-      .catch(() => {
-        showToast("Tap video or click Resync to start playback");
+      .catch((err) => {
+        // Ignore AbortError caused by normal pauses/seeks; only handle browser autoplay blocks
+        if (err?.name !== "NotAllowedError") return;
+
+        const holdTime = Number.isFinite(targetTime) ? targetTime : video.currentTime;
+        programmaticPause();
+        if (Math.abs(video.currentTime - holdTime) > 0.35) {
+          programmaticSeek(holdTime);
+        }
+
+        // Immediately pause the shared room so the other user doesn't play ahead
+        if (latestPlayback?.isPlaying) {
+          pushPlayback(false, holdTime, "autoplay");
+        }
+
+        unlockOverlayText.textContent = "Tap to start playback";
+        unlockOverlay.classList.remove("hidden");
       });
   }
 }
@@ -583,7 +614,7 @@ function getLiveTargetTime() {
   return anchorTime + elapsed;
 }
 
-function pushPlayback(isPlaying, customTime) {
+function pushPlayback(isPlaying, customTime, reason = "") {
   if (!video.src) return;
   const now = nowServer();
   const actionId = makeActionId();
@@ -593,7 +624,8 @@ function pushPlayback(isPlaying, customTime) {
     updatedAt: now,
     by: clientId,
     byName: currentUser || "Abhi",
-    actionId
+    actionId,
+    reason
   };
 
   lastLocalCommandAt = Date.now();
@@ -685,9 +717,13 @@ function applyRemotePlayback(state, forceSeek) {
     // Unconditional pause + exact timestamp snap
     pausedForPartnerBuffer = false;
     clearSelfBuffering(false);
+    hideUnlockOverlay();
     programmaticPause();
     if (Math.abs(video.currentTime - state.time) > 0.35 || forceSeek) {
       programmaticSeek(state.time);
+    }
+    if (state.reason === "autoplay") {
+      showToast(`Waiting for ${state.byName || "partner"} to tap play`);
     }
     updatePlayerBanner();
     updateStatusBar();
@@ -729,7 +765,7 @@ function applyRemotePlayback(state, forceSeek) {
 
   video.playbackRate = 1.0;
   if (video.paused) {
-    programmaticPlay();
+    programmaticPlay(targetTime);
   }
   updatePlayerBanner();
   updateStatusBar();
@@ -775,6 +811,29 @@ resyncBtn.addEventListener("click", () => {
   video.playbackRate = 1.0;
   applyRemotePlayback(latestPlayback, true);
   showToast("Synced to live timestamp");
+});
+
+unlockOverlay.addEventListener("click", () => {
+  hideUnlockOverlay();
+  if (!video.src) return;
+
+  if (!areBothOnline()) {
+    showToast(`Both must be online to play (waiting for ${getPartnerName() || "partner"})`);
+    return;
+  }
+  if (isPartnerBuffering()) {
+    showToast(`Waiting for ${getBufferingPartnerName()} to finish buffering…`);
+    return;
+  }
+
+  const startTime = latestPlayback ? latestPlayback.time : video.currentTime;
+  if (Math.abs(video.currentTime - startTime) > 0.35) {
+    programmaticSeek(startTime);
+  }
+
+  // Runs inside a real tap gesture -> unlocks audio and triggers the normal "play" sync for both
+  video.playbackRate = 1.0;
+  video.play().catch(() => {});
 });
 
 // =========================================================
@@ -926,6 +985,7 @@ video.addEventListener("waiting", () => {
 });
 
 video.addEventListener("playing", () => {
+  hideUnlockOverlay(); // Always clear the overlay once video actually starts playing
   if (isSelfBuffering || bufferReportTimer) {
     clearSelfBuffering(true);
   }
@@ -948,7 +1008,7 @@ function handleBufferingStateChange() {
   } else if (pausedForPartnerBuffer) {
     pausedForPartnerBuffer = false;
     if (latestPlayback?.isPlaying && video.paused && areBothOnline()) {
-      programmaticPlay();
+      programmaticPlay(getLiveTargetTime());
     }
   }
 
