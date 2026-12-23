@@ -399,13 +399,93 @@ video {
   outline: none;
 }
 
-video::cue {
-  background: rgba(8, 9, 13, 0.72);
+/* Fullscreen container expansion (overrides mobile 44dvh cap cleanly) */
+.player-wrap:fullscreen,
+.player-wrap:-webkit-full-screen {
+  width: 100vw;
+  height: 100vh;
+  max-height: none;
+  aspect-ratio: auto;
+  background: #000000;
+}
+
+/* Custom subtitle stage locked strictly over the painted video area */
+.sub-stage {
+  position: absolute;
+  z-index: 8;
+  pointer-events: none;
+  overflow: hidden;
+}
+
+.sub-cue-box {
+  position: absolute;
+  left: 4%;
+  right: 4%;
+  bottom: 5.5%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 2px;
+  text-align: center;
+}
+
+/* Netflix-inspired subtitle styling: clean sans-serif, crisp drop shadow, no background box */
+.sub-line {
+  font-family: "Netflix Sans", "Helvetica Neue", "Inter", Arial, sans-serif;
+  font-weight: 500;
   color: #ffffff;
-  font-family: "Inter", system-ui, sans-serif;
-  font-size: 1.04em;
-  line-height: 1.35;
-  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.9);
+  background: transparent;
+  border: none;
+  padding: 0;
+  line-height: 1.28;
+  letter-spacing: -0.005em;
+  white-space: pre-wrap;
+  text-shadow:
+    0 2px 4px rgba(0, 0, 0, 0.95),
+    0 0 6px rgba(0, 0, 0, 0.85),
+    1px 1px 2px rgba(0, 0, 0, 0.95),
+    -1px -1px 2px rgba(0, 0, 0, 0.72);
+}
+
+/* Subtle auto-hiding corner fullscreen button */
+.player-fs-btn {
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 12;
+  width: 34px;
+  height: 34px;
+  border-radius: var(--radius-sm);
+  background: rgba(12, 14, 20, 0.62);
+  backdrop-filter: blur(6px);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: rgba(255, 255, 255, 0.88);
+  opacity: 0;
+  pointer-events: none;
+  transition: opacity 0.2s ease, background 0.15s ease, color 0.15s ease;
+}
+
+.player-wrap.has-media.fs-visible .player-fs-btn,
+.player-wrap.has-media .player-fs-btn:focus-visible {
+  opacity: 1;
+  pointer-events: auto;
+}
+
+.player-fs-btn:hover {
+  background: rgba(20, 24, 35, 0.88);
+  color: #ffffff;
+}
+
+.player-fs-btn .icon-exit-fs {
+  display: none;
+}
+
+.player-wrap.is-fullscreen .player-fs-btn .icon-enter-fs {
+  display: none;
+}
+
+.player-wrap.is-fullscreen .player-fs-btn .icon-exit-fs {
+  display: block;
 }
 
 .empty-state {
@@ -497,10 +577,14 @@ video::cue {
   border-radius: 50%;
   background: var(--accent);
   color: #ffffff;
-  display: grid;
-  place-items: center;
-  font-size: 0.72rem;
-  padding-left: 2px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+}
+
+.unlock-icon svg {
+  display: block;
 }
 
 .spinner {
