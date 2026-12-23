@@ -74,8 +74,16 @@
   <!-- Main workspace: video player + Discord-style chat -->
   <main class="workspace" id="workspace">
     <section class="player-wrap">
-      <!-- No crossorigin attribute for Tigris; nodownload hides Download in the 3-dot menu -->
-      <video id="video" controls controlsList="nodownload" playsinline preload="auto"></video>
+      <!-- No crossorigin for Tigris; hides Download and Cast from the video menu -->
+      <video
+        id="video"
+        controls
+        controlsList="nodownload noremoteplayback noplaybackrate"
+        disableRemotePlayback
+        disablePictureInPicture
+        playsinline
+        preload="auto"
+      ></video>
 
       <!-- Subtle empty state shown before a movie URL is loaded -->
       <div id="empty-state" class="empty-state">
