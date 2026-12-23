@@ -450,11 +450,11 @@ video {
 /* Subtle auto-hiding corner fullscreen button */
 .player-fs-btn {
   position: absolute;
-  top: 12px;
-  right: 12px;
+  top: 16px;
+  right: 16px;
   z-index: 12;
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: var(--radius-sm);
   background: rgba(12, 14, 20, 0.62);
   backdrop-filter: blur(6px);
@@ -463,6 +463,12 @@ video {
   opacity: 0;
   pointer-events: none;
   transition: opacity 0.2s ease, background 0.15s ease, color 0.15s ease;
+}
+
+/* Extra breathing room in fullscreen to clear rounded phone edges and cutouts */
+.player-wrap.is-fullscreen .player-fs-btn {
+  top: calc(20px + env(safe-area-inset-top, 0px));
+  right: calc(22px + env(safe-area-inset-right, 0px));
 }
 
 .player-wrap.has-media.fs-visible .player-fs-btn,
