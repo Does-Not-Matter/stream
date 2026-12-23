@@ -35,7 +35,6 @@ const bufferingRef = ref(db, "buffering");
 const subtitlesRef = ref(db, "subtitles");
 const ccRef = ref(db, "cc");
 const chatRef = ref(db, "chat");
-const chatRef = ref(db, "chat");
 
 // =========================================================
 // 2. DOM REFERENCES & STATE
