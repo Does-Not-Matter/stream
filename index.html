@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=7" />
+  <link rel="stylesheet" href="style.css?v=9" />
 </head>
 <body>
 
@@ -97,6 +97,14 @@
         <span id="buffer-banner-text">Waiting for partner to buffer…</span>
       </div>
 
+      <!-- Shown only if the browser blocks unmuted autoplay on an untouched tab -->
+      <button id="unlock-overlay" class="unlock-overlay hidden" type="button">
+        <span class="unlock-pill">
+          <span class="unlock-icon">▶</span>
+          <span id="unlock-overlay-text">Tap to start playback</span>
+        </span>
+      </button>
+
       <div id="toast" class="toast" aria-live="polite"></div>
     </section>
 
@@ -129,6 +137,6 @@
     </aside>
   </main>
 
-  <script type="module" src="script.js?v=8"></script>
+  <script type="module" src="script.js?v=9"></script>
 </body>
 </html>
