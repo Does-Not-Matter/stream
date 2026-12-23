@@ -82,6 +82,8 @@ const partnerPresenceText = document.getElementById("partner-presence-text");
 // Keep audio pitch natural during subtle 0.90x-1.10x drift catch-up
 video.preservesPitch = true;
 video.webkitPreservesPitch = true;
+// Prevent right-click / long-press "Save video as" menu
+video.addEventListener("contextmenu", (e) => e.preventDefault());
 
 const clientId = Math.random().toString(36).slice(2, 10);
 const makeActionId = () => `${clientId}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
