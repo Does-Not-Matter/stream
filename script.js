@@ -104,6 +104,8 @@ let bufferKeepaliveTimer = null;
 let myBufferRef = null;
 // Presence tracking state
 let isDbConnected = false;
+let hasConnectedOnce = false;
+let hasInitialPresenceSync = false;
 let presenceMap = {};
 let myPresenceRef = null;
 
@@ -161,6 +163,56 @@ function getPartnerName() {
   return "";
 }
 
+function isPartnerOnline() {
+  const partner = getPartnerName();
+  if (!partner) return false;
+  const partnerSessions = presenceMap[partner];
+  return Boolean(partnerSessions && Object.keys(partnerSessions).length > 0);
+}
+
+function areBothOnline() {
+  return isDbConnected && ALLOWED_USERS.includes(currentUser) && isPartnerOnline();
+}
+
+// Enforce the "both online" rule: pause immediately if either user drops offline
+function enforceOnlinePlaybackRule(showOfflineToast = false) {
+  if (!hasInitialPresenceSync) return;
+
+  updatePlayerBanner();
+  updateStatusBar();
+
+  if (areBothOnline()) return;
+
+  const wasPlayingLocally = !video.paused;
+  const roomWasPlaying = Boolean(latestPlayback?.isPlaying);
+
+  if (wasPlayingLocally) {
+    programmaticPause();
+  }
+
+  // If we're still online and the partner left mid-movie, freeze shared room state
+  // at the exact current frame so neither person misses anything
+  if (isDbConnected && roomWasPlaying && video.src) {
+    const pauseTime =
+      wasPlayingLocally && video.readyState >= 1
+        ? video.currentTime
+        : (latestPlayback?.time ?? video.currentTime ?? 0);
+
+    pausedForPartnerBuffer = false;
+    clearSelfBuffering(false);
+    pushPlayback(false, pauseTime);
+  }
+
+  if (showOfflineToast && (wasPlayingLocally || roomWasPlaying)) {
+    const partner = getPartnerName();
+    showToast(
+      !isDbConnected
+        ? "Connection lost — playback paused"
+        : `${partner || "Partner"} went offline — playback paused`
+    );
+  }
+}
+
 function clearOwnPresence() {
   if (!myPresenceRef) return;
   const oldRef = myPresenceRef;
@@ -211,16 +263,32 @@ function updatePartnerPresenceUI() {
 
 // Re-register presence automatically on initial connect and after Wi-Fi drops
 onValue(ref(db, ".info/connected"), (snap) => {
-  isDbConnected = Boolean(snap.val());
-  if (isDbConnected && ALLOWED_USERS.includes(currentUser)) {
-    syncOwnPresence();
+  const connected = Boolean(snap.val());
+  const lostConnection = hasConnectedOnce && isDbConnected && !connected;
+  isDbConnected = connected;
+
+  if (connected) {
+    hasConnectedOnce = true;
+    if (ALLOWED_USERS.includes(currentUser)) {
+      syncOwnPresence();
+    }
   }
+
+  updatePartnerPresenceUI();
+  enforceOnlinePlaybackRule(lostConnection);
 });
 
 // Watch both users' presence in real time
 onValue(presenceRef, (snap) => {
+  const wasPartnerOnline = hasInitialPresenceSync && isPartnerOnline();
   presenceMap = snap.val() || {};
+  hasInitialPresenceSync = true;
+
+  const nowPartnerOnline = isPartnerOnline();
   updatePartnerPresenceUI();
+
+  // Pause automatically if the partner just went offline (or room is playing while offline)
+  enforceOnlinePlaybackRule(wasPartnerOnline && !nowPartnerOnline);
 });
 
 function setCurrentUser(name) {
@@ -238,8 +306,9 @@ function setCurrentUser(name) {
   bindBufferDisconnect(name);
   updateRoleVisibility();
   handleBufferingStateChange();
-  syncOwnPresence();         // <-- add this
-  updatePartnerPresenceUI(); // <-- add this
+  syncOwnPresence();
+  updatePartnerPresenceUI();
+  enforceOnlinePlaybackRule(false); // <-- add this
 }
 
 if (ALLOWED_USERS.includes(currentUser)) {
@@ -296,7 +365,57 @@ chatToggleBtn.addEventListener("click", () => {
   chatToggleBtn.classList.toggle("active", !isNowHidden);
 });
 
+// Shows one clean banner for offline lock, connection loss, or partner buffering
+function updatePlayerBanner() {
+  const partner = getPartnerName();
+  const partnerBuffering = getBufferingPartnerName();
+
+  if (!isDbConnected && hasConnectedOnce && currentMediaUrl) {
+    bufferBannerText.textContent = "Connection lost — paused";
+    bufferBanner.classList.remove("hidden");
+    return;
+  }
+
+  if (
+    currentMediaUrl &&
+    ALLOWED_USERS.includes(currentUser) &&
+    hasInitialPresenceSync &&
+    !isPartnerOnline()
+  ) {
+    bufferBannerText.textContent = `Waiting for ${partner} to come online…`;
+    bufferBanner.classList.remove("hidden");
+    return;
+  }
+
+  if (partnerBuffering && latestPlayback?.isPlaying) {
+    bufferBannerText.textContent = `Waiting for ${partnerBuffering} to buffer…`;
+    bufferBanner.classList.remove("hidden");
+    return;
+  }
+
+  bufferBanner.classList.add("hidden");
+}
+
 function updateStatusBar() {
+  if (!isDbConnected && hasConnectedOnce) {
+    syncDot.classList.remove("live");
+    syncDot.classList.add("buffering");
+    syncStatus.textContent = "Reconnecting…";
+    return;
+  }
+
+  if (
+    currentMediaUrl &&
+    ALLOWED_USERS.includes(currentUser) &&
+    hasInitialPresenceSync &&
+    !isPartnerOnline()
+  ) {
+    syncDot.classList.remove("live");
+    syncDot.classList.add("buffering");
+    syncStatus.textContent = `Waiting for ${getPartnerName()} to come online`;
+    return;
+  }
+
   const activeBuffers = getActiveBufferingUsers();
 
   if (activeBuffers.length > 0) {
@@ -361,6 +480,7 @@ onValue(mediaRef, (snap) => {
   if (!data || !data.url) {
     emptyState.classList.remove("hidden");
     if (isAbhi()) setSetupDrawerOpen(true);
+    updatePlayerBanner();
     updateStatusBar();
     return;
   }
@@ -374,6 +494,7 @@ onValue(mediaRef, (snap) => {
   video.load();
 
   if (isAbhi()) setSetupDrawerOpen(false);
+  updatePlayerBanner();
   updateStatusBar();
 });
 
@@ -381,13 +502,22 @@ onValue(mediaRef, (snap) => {
 // 6. CORE PLAYBACK & DRIFT-FREE SYNC ENGINE
 // =========================================================
 function programmaticPlay() {
+  if (!areBothOnline()) {
+    programmaticPause();
+    return;
+  }
+
   ignorePlayUntil = Date.now() + 600;
   const playPromise = video.play();
   if (playPromise && typeof playPromise.then === "function") {
     playPromise
       .then(() => {
-        // Guard against a remote pause or partner buffer arriving while play() was resolving
-        if ((latestPlayback && !latestPlayback.isPlaying) || isPartnerBuffering()) {
+        // Guard against a remote pause, partner buffer, or disconnect arriving mid-promise
+        if (
+          (latestPlayback && !latestPlayback.isPlaying) ||
+          isPartnerBuffering() ||
+          !areBothOnline()
+        ) {
           programmaticPause();
         }
       })
@@ -464,6 +594,18 @@ function pushPlayback(isPlaying, customTime) {
 video.addEventListener("play", () => {
   if (Date.now() < ignorePlayUntil) return;
 
+  // Block playback unless both users are online
+  if (!areBothOnline()) {
+    programmaticPause();
+    const partner = getPartnerName();
+    showToast(
+      !isDbConnected
+        ? "You're offline — waiting to reconnect"
+        : `Both must be online to play (waiting for ${partner || "partner"})`
+    );
+    return;
+  }
+
   // Don't resume over a partner who is actively buffering
   if (isPartnerBuffering()) {
     programmaticPause();
@@ -501,6 +643,14 @@ video.addEventListener("pause", () => {
 video.addEventListener("seeked", () => {
   if (Date.now() < ignoreSeekUntil) return;
   video.playbackRate = 1.0;
+
+  // Allow scrubbing while paused, but never start playback if partner is offline
+  if (!video.paused && !areBothOnline()) {
+    programmaticPause();
+    pushPlayback(false);
+    return;
+  }
+
   pushPlayback(!video.paused);
 });
 
@@ -515,6 +665,19 @@ function applyRemotePlayback(state, forceSeek) {
     if (Math.abs(video.currentTime - state.time) > 0.35 || forceSeek) {
       programmaticSeek(state.time);
     }
+    updatePlayerBanner();
+    updateStatusBar();
+    return;
+  }
+
+  // Refuse remote play if either user is offline
+  if (!areBothOnline()) {
+    pausedForPartnerBuffer = false;
+    programmaticPause();
+    if (Math.abs(video.currentTime - state.time) > 0.5 || forceSeek) {
+      programmaticSeek(state.time);
+    }
+    updatePlayerBanner();
     updateStatusBar();
     return;
   }
@@ -530,6 +693,7 @@ function applyRemotePlayback(state, forceSeek) {
     if (Math.abs(video.currentTime - targetTime) > 0.5 || forceSeek) {
       programmaticSeek(targetTime);
     }
+    updatePlayerBanner();
     updateStatusBar();
     return;
   }
@@ -543,6 +707,7 @@ function applyRemotePlayback(state, forceSeek) {
   if (video.paused) {
     programmaticPlay();
   }
+  updatePlayerBanner();
   updateStatusBar();
 }
 
@@ -619,6 +784,13 @@ setInterval(() => {
     if (!video.paused && Date.now() - lastLocalCommandAt > 900) {
       programmaticPause();
     }
+    if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
+    return;
+  }
+
+  // 1b) Guarantee playback stops if either user drops offline
+  if (!areBothOnline()) {
+    enforceOnlinePlaybackRule(false);
     if (video.playbackRate !== 1.0) video.playbackRate = 1.0;
     return;
   }
@@ -741,24 +913,18 @@ function handleBufferingStateChange() {
   const partnerName = getBufferingPartnerName();
 
   if (partnerName && latestPlayback?.isPlaying) {
-    bufferBannerText.textContent = `Waiting for ${partnerName} to buffer…`;
-    bufferBanner.classList.remove("hidden");
-
     if (!pausedForPartnerBuffer) {
       pausedForPartnerBuffer = true;
       programmaticPause();
     }
-  } else {
-    bufferBanner.classList.add("hidden");
-
-    if (pausedForPartnerBuffer) {
-      pausedForPartnerBuffer = false;
-      if (latestPlayback?.isPlaying && video.paused) {
-        programmaticPlay();
-      }
+  } else if (pausedForPartnerBuffer) {
+    pausedForPartnerBuffer = false;
+    if (latestPlayback?.isPlaying && video.paused && areBothOnline()) {
+      programmaticPlay();
     }
   }
 
+  updatePlayerBanner();
   updateStatusBar();
 }
 
