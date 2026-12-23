@@ -138,15 +138,14 @@ function updateRoleVisibility() {
   const abhi = isAbhi();
   setupBtn.classList.toggle("hidden", !abhi);
 
+  // Keep the same default empty-state prompt for both profiles
+  emptyStateText.textContent = "Paste a Tigris URL in Media to start";
+
   if (!abhi) {
     setupDrawer.classList.add("hidden");
     setupBtn.classList.remove("active");
-    emptyStateText.textContent = "Waiting for Abhi to load a movie";
-  } else {
-    emptyStateText.textContent = "Paste a Tigris URL in Media to start";
-    if (!currentMediaUrl) {
-      setSetupDrawerOpen(true);
-    }
+  } else if (!currentMediaUrl) {
+    setSetupDrawerOpen(true);
   }
 }
 
