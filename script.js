@@ -173,7 +173,12 @@ function isPartnerOnline() {
 }
 
 function areBothOnline() {
-  return isDbConnected && ALLOWED_USERS.includes(currentUser) && isPartnerOnline();
+  return (
+    isDbConnected &&
+    isTabForeground() &&
+    ALLOWED_USERS.includes(currentUser) &&
+    isPartnerOnline()
+  );
 }
 
 // Enforce the "both online" rule: pause immediately if either user drops offline
@@ -225,8 +230,15 @@ function clearOwnPresence() {
   remove(oldRef).catch(() => {});
 }
 
+// True only while this tab is actively in the foreground (not minimized or behind another tab)
+const isTabForeground = () => document.visibilityState === "visible";
+
 function syncOwnPresence() {
-  if (!ALLOWED_USERS.includes(currentUser) || !isDbConnected) return;
+  // Drop offline immediately if disconnected or tab is not in the foreground
+  if (!ALLOWED_USERS.includes(currentUser) || !isDbConnected || !isTabForeground()) {
+    clearOwnPresence();
+    return;
+  }
 
   // Store per-tab clientId so refreshing or closing a duplicate tab doesn't flicker offline
   const nextRef = ref(db, `presence/${currentUser}/${clientId}`);
@@ -238,8 +250,8 @@ function syncOwnPresence() {
   onDisconnect(nextRef)
     .remove()
     .then(() => {
-      // Only write online if this profile is still active and connected
-      if (myPresenceRef === nextRef && isDbConnected) {
+      // Only mark online if this profile is still active, connected, and in the foreground
+      if (myPresenceRef === nextRef && isDbConnected && isTabForeground()) {
         set(nextRef, { online: true, at: nowServer() });
       }
     })
@@ -293,6 +305,19 @@ onValue(presenceRef, (snap) => {
   // Pause automatically if the partner just went offline (or room is playing while offline)
   enforceOnlinePlaybackRule(wasPartnerOnline && !nowPartnerOnline);
 });
+
+// Shift to offline immediately when switching tabs, minimizing, or backgrounding the browser
+function handleVisibilityChange() {
+  syncOwnPresence();
+  enforceOnlinePlaybackRule(false);
+}
+
+document.addEventListener("visibilitychange", handleVisibilityChange);
+window.addEventListener("pagehide", () => {
+  clearOwnPresence();
+  enforceOnlinePlaybackRule(false);
+});
+window.addEventListener("pageshow", handleVisibilityChange);
 
 function setCurrentUser(name) {
   if (!ALLOWED_USERS.includes(name)) return;
