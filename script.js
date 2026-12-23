@@ -58,6 +58,7 @@ const chatToggleBtn = document.getElementById("chat-toggle-btn");
 const setupDrawer = document.getElementById("setup-drawer");
 const urlInput = document.getElementById("url-input");
 const loadUrlBtn = document.getElementById("load-url-btn");
+const clearUrlBtn = document.getElementById("clear-url-btn");
 const srtInput = document.getElementById("srt-input");
 const subStatus = document.getElementById("sub-status");
 const clearSubBtn = document.getElementById("clear-sub-btn");
@@ -365,24 +366,12 @@ chatToggleBtn.addEventListener("click", () => {
   chatToggleBtn.classList.toggle("active", !isNowHidden);
 });
 
-// Shows one clean banner for offline lock, connection loss, or partner buffering
+// Only show the player banner for lost connection or active partner buffering
 function updatePlayerBanner() {
-  const partner = getPartnerName();
   const partnerBuffering = getBufferingPartnerName();
 
   if (!isDbConnected && hasConnectedOnce && currentMediaUrl) {
     bufferBannerText.textContent = "Connection lost — paused";
-    bufferBanner.classList.remove("hidden");
-    return;
-  }
-
-  if (
-    currentMediaUrl &&
-    ALLOWED_USERS.includes(currentUser) &&
-    hasInitialPresenceSync &&
-    !isPartnerOnline()
-  ) {
-    bufferBannerText.textContent = `Waiting for ${partner} to come online…`;
     bufferBanner.classList.remove("hidden");
     return;
   }
@@ -404,8 +393,14 @@ function updateStatusBar() {
     return;
   }
 
+  // Default state whenever no movie link is loaded
+  if (!currentMediaUrl) {
+    syncDot.classList.remove("live", "buffering");
+    syncStatus.textContent = "Waiting for movie";
+    return;
+  }
+
   if (
-    currentMediaUrl &&
     ALLOWED_USERS.includes(currentUser) &&
     hasInitialPresenceSync &&
     !isPartnerOnline()
@@ -427,12 +422,6 @@ function updateStatusBar() {
 
   syncDot.classList.remove("buffering");
 
-  if (!currentMediaUrl) {
-    syncDot.classList.remove("live");
-    syncStatus.textContent = "Waiting for movie";
-    return;
-  }
-
   if (!latestPlayback) {
     syncDot.classList.remove("live");
     syncStatus.textContent = "Movie ready";
@@ -446,8 +435,26 @@ function updateStatusBar() {
 }
 
 // =========================================================
-// 5. SHARED MOVIE URL SYNC (ABHI LOADS, BOTH RECEIVE)
+// 5. SHARED MOVIE URL SYNC (ABHI LOADS OR CLEARS, BOTH SYNC)
 // =========================================================
+function resetLocalVideo() {
+  currentMediaUrl = "";
+  latestPlayback = null;
+  latestHeartbeat = null;
+  lastAppliedActionId = null;
+  pausedForPartnerBuffer = false;
+  clearSelfBuffering(false);
+
+  urlInput.value = "";
+  programmaticPause();
+  video.removeAttribute("src");
+  video.load(); // Clears the last video frame from the player
+
+  emptyState.classList.remove("hidden");
+  updatePlayerBanner();
+  updateStatusBar();
+}
+
 function loadSharedMovie() {
   if (!isAbhi()) return;
   const url = urlInput.value.trim();
@@ -470,7 +477,19 @@ function loadSharedMovie() {
   showToast("Movie loaded for both");
 }
 
+function clearSharedMovie() {
+  if (!isAbhi()) return;
+  clearSelfBuffering(false);
+  remove(mediaRef);
+  remove(playbackRef);
+  remove(heartbeatRef);
+  remove(bufferingRef);
+  resetLocalVideo();
+  showToast("Movie link cleared");
+}
+
 loadUrlBtn.addEventListener("click", loadSharedMovie);
+clearUrlBtn.addEventListener("click", clearSharedMovie);
 urlInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter") loadSharedMovie();
 });
@@ -478,10 +497,16 @@ urlInput.addEventListener("keydown", (e) => {
 onValue(mediaRef, (snap) => {
   const data = snap.val();
   if (!data || !data.url) {
-    emptyState.classList.remove("hidden");
+    // Reset cleanly on both devices when Abhi clears the link
+    if (currentMediaUrl || video.getAttribute("src")) {
+      resetLocalVideo();
+    } else {
+      urlInput.value = "";
+      emptyState.classList.remove("hidden");
+      updatePlayerBanner();
+      updateStatusBar();
+    }
     if (isAbhi()) setSetupDrawerOpen(true);
-    updatePlayerBanner();
-    updateStatusBar();
     return;
   }
 
@@ -713,7 +738,13 @@ function applyRemotePlayback(state, forceSeek) {
 
 onValue(playbackRef, (snap) => {
   const state = snap.val();
-  if (!state) return;
+  if (!state) {
+    latestPlayback = null;
+    lastAppliedActionId = null;
+    updatePlayerBanner();
+    updateStatusBar();
+    return;
+  }
   latestPlayback = state;
 
   if (state.by === clientId || state.actionId === lastAppliedActionId) {
@@ -730,9 +761,7 @@ onValue(playbackRef, (snap) => {
 });
 
 onValue(heartbeatRef, (snap) => {
-  const hb = snap.val();
-  if (!hb) return;
-  latestHeartbeat = hb;
+  latestHeartbeat = snap.val() || null;
 });
 
 video.addEventListener("loadedmetadata", () => {
