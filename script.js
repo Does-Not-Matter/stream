@@ -65,6 +65,10 @@ const clearSubBtn = document.getElementById("clear-sub-btn");
 
 const workspace = document.getElementById("workspace");
 const video = document.getElementById("video");
+const playerWrap = document.getElementById("player-wrap");
+const subStage = document.getElementById("sub-stage");
+const subCueBox = document.getElementById("sub-cue-box");
+const playerFsBtn = document.getElementById("player-fs-btn");
 const emptyState = document.getElementById("empty-state");
 const emptyStateText = document.getElementById("empty-state-text");
 const bufferBanner = document.getElementById("buffer-banner");
@@ -121,8 +125,10 @@ let lastLocalCommandAt = 0;
 // Subtitles & chat state
 let ccEnabled = true;
 let hasInitialCcSync = false;
-let ignoreTrackChangeUntil = 0;
-let currentVttBlobUrl = null;
+let parsedCues = [];
+let lastRenderedCueKey = "";
+let cueRafId = null;
+let fsHideTimer = null;
 let cachedMessages = [];
 
 const isAbhi = () => currentUser === "Abhi";
@@ -489,6 +495,8 @@ function resetLocalVideo() {
 
   emptyState.classList.remove("hidden");
   hideUnlockOverlay(); // Ensure unlock prompt doesn't linger after clearing the link
+  playerWrap.classList.remove("has-media", "fs-visible");
+  renderActiveCues(); // Clear any subtitle still on screen
   updatePlayerBanner();
   updateStatusBar();
 }
@@ -549,6 +557,7 @@ onValue(mediaRef, (snap) => {
   }
 
   emptyState.classList.add("hidden");
+  playerWrap.classList.add("has-media");
   if (data.url === currentMediaUrl) return;
 
   currentMediaUrl = data.url;
@@ -825,6 +834,7 @@ onValue(heartbeatRef, (snap) => {
 });
 
 video.addEventListener("loadedmetadata", () => {
+  updateSubtitleBounds();
   if (latestPlayback) {
     applyRemotePlayback(latestPlayback, true);
   }
@@ -1047,7 +1057,7 @@ onValue(bufferingRef, (snap) => {
 });
 
 // =========================================================
-// 9. .SRT -> .VTT CONVERSION & SYNCED SUBTITLES
+// 9. CUSTOM NETFLIX-STYLE SUBTITLES & FULLSCREEN CONTAINER
 // =========================================================
 function srtToVtt(srtText) {
   const cleaned = srtText
@@ -1060,13 +1070,169 @@ function srtToVtt(srtText) {
   return "WEBVTT\n\n" + cleaned.trim() + "\n";
 }
 
-function updateCaptionVisibility() {
-  // Guard so our own mode update doesn't re-trigger the native textTracks listener
-  ignoreTrackChangeUntil = Date.now() + 500;
-  for (const track of video.textTracks) {
-    track.mode = ccEnabled ? "showing" : "hidden";
+function parseTimestamp(ts) {
+  const parts = ts.trim().replace(",", ".").split(":");
+  if (parts.length === 3) {
+    return Number(parts[0]) * 3600 + Number(parts[1]) * 60 + Number(parts[2]);
   }
+  if (parts.length === 2) {
+    return Number(parts[0]) * 60 + Number(parts[1]);
+  }
+  return NaN;
+}
+
+function parseVttCues(vttText) {
+  if (!vttText) return [];
+  const blocks = vttText
+    .replace(/^\uFEFF/, "")
+    .replace(/\r\n/g, "\n")
+    .replace(/\r/g, "\n")
+    .split(/\n{2,}/);
+
+  const cues = [];
+  for (const block of blocks) {
+    const lines = block.split("\n").map((l) => l.trimEnd());
+    const arrowIdx = lines.findIndex((l) => l.includes("-->"));
+    if (arrowIdx === -1) continue;
+
+    // Ignore trailing WebVTT layout settings after the end timestamp
+    const [rawStart, rawEndPart] = lines[arrowIdx].split("-->");
+    const rawEnd = (rawEndPart || "").trim().split(/\s+/)[0];
+    const start = parseTimestamp(rawStart);
+    const end = parseTimestamp(rawEnd);
+    if (!Number.isFinite(start) || !Number.isFinite(end)) continue;
+
+    const text = lines
+      .slice(arrowIdx + 1)
+      .join("\n")
+      .replace(/\{\\[^}]+\}/g, "") // Strip ASS tags like {\an8}
+      .replace(/<\/?font[^>]*>/gi, "") // Strip legacy <font> wrappers
+      .trim();
+
+    if (text) {
+      cues.push({ start, end, text });
+    }
+  }
+  return cues;
+}
+
+// Safe HTML formatter preserving <i>, <b>, <u> and line breaks
+function formatCueHtml(raw) {
+  const escaped = raw
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+  return escaped
+    .replace(/&lt;(\/?)(i|b|u)&gt;/gi, "<$1$2>")
+    .replace(/\n/g, "<br>");
+}
+
+// Compute the exact painted video rectangle inside object-fit: contain
+function updateSubtitleBounds() {
+  const wrapW = playerWrap.clientWidth;
+  const wrapH = playerWrap.clientHeight;
+  const vidW = video.videoWidth;
+  const vidH = video.videoHeight;
+
+  if (!wrapW || !wrapH || !vidW || !vidH) return;
+
+  const wrapRatio = wrapW / wrapH;
+  const vidRatio = vidW / vidH;
+
+  let renderedW;
+  let renderedH;
+
+  if (vidRatio > wrapRatio) {
+    // Letterboxed top & bottom (e.g., 1920x800 in 16:9)
+    renderedW = wrapW;
+    renderedH = wrapW / vidRatio;
+  } else {
+    // Pillarboxed left & right
+    renderedH = wrapH;
+    renderedW = wrapH * vidRatio;
+  }
+
+  const offsetX = (wrapW - renderedW) / 2;
+  const offsetY = (wrapH - renderedH) / 2;
+
+  subStage.style.left = `${offsetX}px`;
+  subStage.style.top = `${offsetY}px`;
+  subStage.style.width = `${renderedW}px`;
+  subStage.style.height = `${renderedH}px`;
+
+  // Scale font proportionally to actual video height so mobile & fullscreen look balanced
+  const fontSize = Math.max(13, Math.min(42, renderedH * 0.054));
+  subCueBox.style.fontSize = `${fontSize.toFixed(1)}px`;
+}
+
+function renderActiveCues() {
+  if (!ccEnabled || parsedCues.length === 0 || !currentMediaUrl) {
+    if (lastRenderedCueKey !== "") {
+      lastRenderedCueKey = "";
+      subCueBox.innerHTML = "";
+    }
+    return;
+  }
+
+  const t = video.currentTime;
+  const active = parsedCues.filter((c) => t >= c.start && t <= c.end);
+  const key = active.map((c) => `${c.start}-${c.end}`).join("|");
+
+  if (key === lastRenderedCueKey) return;
+  lastRenderedCueKey = key;
+
+  subCueBox.innerHTML = "";
+  active.forEach((cue) => {
+    const line = document.createElement("div");
+    line.className = "sub-line";
+    line.innerHTML = formatCueHtml(cue.text);
+    subCueBox.appendChild(line);
+  });
+}
+
+// Frame-accurate cue updates while playing (avoids 250ms timeupdate lag)
+function stopCueLoop() {
+  if (cueRafId !== null) {
+    cancelAnimationFrame(cueRafId);
+    cueRafId = null;
+  }
+}
+
+function startCueLoop() {
+  if (cueRafId !== null) return;
+  const tick = () => {
+    renderActiveCues();
+    if (!video.paused && ccEnabled && parsedCues.length > 0) {
+      cueRafId = requestAnimationFrame(tick);
+    } else {
+      cueRafId = null;
+    }
+  };
+  cueRafId = requestAnimationFrame(tick);
+}
+
+video.addEventListener("timeupdate", renderActiveCues);
+video.addEventListener("seeked", renderActiveCues);
+video.addEventListener("resize", updateSubtitleBounds);
+video.addEventListener("playing", startCueLoop);
+video.addEventListener("pause", stopCueLoop);
+video.addEventListener("ended", stopCueLoop);
+
+// Recalculate exact video area whenever layout, chat toggle, rotation, or fullscreen changes
+if (typeof ResizeObserver !== "undefined") {
+  new ResizeObserver(updateSubtitleBounds).observe(playerWrap);
+}
+window.addEventListener("resize", updateSubtitleBounds);
+
+function updateCaptionVisibility() {
   ccBtn.classList.toggle("active", ccEnabled);
+  lastRenderedCueKey = "";
+  renderActiveCues();
+  if (ccEnabled && !video.paused && parsedCues.length > 0) {
+    startCueLoop();
+  } else {
+    stopCueLoop();
+  }
 }
 
 function pushCcState(enabled) {
@@ -1079,36 +1245,19 @@ function pushCcState(enabled) {
 }
 
 function renderSubtitles(vttText, fileName) {
-  ignoreTrackChangeUntil = Date.now() + 800;
-  video.querySelectorAll("track").forEach((el) => el.remove());
+  parsedCues = parseVttCues(vttText);
+  lastRenderedCueKey = "";
 
-  if (currentVttBlobUrl) {
-    URL.revokeObjectURL(currentVttBlobUrl);
-    currentVttBlobUrl = null;
-  }
-
-  if (!vttText) {
+  if (!vttText || parsedCues.length === 0) {
     subStatus.textContent = "No subtitles";
+    subCueBox.innerHTML = "";
+    stopCueLoop();
     return;
   }
 
-  // Same-origin Blob URL avoids any CORS conflict on the video tag
-  const blob = new Blob([vttText], { type: "text/vtt" });
-  currentVttBlobUrl = URL.createObjectURL(blob);
-
-  const track = document.createElement("track");
-  track.kind = "subtitles";
-  track.label = fileName || "Subtitles";
-  track.srclang = "en";
-  track.src = currentVttBlobUrl;
-  track.default = ccEnabled;
-
-  // Re-apply synced visibility once the browser finishes parsing the VTT track
-  track.addEventListener("load", updateCaptionVisibility);
-  video.appendChild(track);
-
   subStatus.textContent = fileName || "Subtitles loaded";
-  requestAnimationFrame(updateCaptionVisibility);
+  updateSubtitleBounds();
+  updateCaptionVisibility();
 }
 
 srtInput.addEventListener("change", async (e) => {
@@ -1148,19 +1297,6 @@ ccBtn.addEventListener("click", () => {
   pushCcState(ccEnabled);
 });
 
-// Sync if either user toggles captions via the browser's built-in video menu
-video.textTracks.addEventListener("change", () => {
-  if (Date.now() < ignoreTrackChangeUntil) return;
-  if (video.textTracks.length === 0) return;
-
-  const anyShowing = Array.from(video.textTracks).some((t) => t.mode === "showing");
-  if (anyShowing !== ccEnabled) {
-    ccEnabled = anyShowing;
-    ccBtn.classList.toggle("active", ccEnabled);
-    pushCcState(ccEnabled);
-  }
-});
-
 onValue(ccRef, (snap) => {
   const data = snap.val();
   const isInitial = !hasInitialCcSync;
@@ -1172,7 +1308,6 @@ onValue(ccRef, (snap) => {
   ccEnabled = data.enabled;
   updateCaptionVisibility();
 
-  // Only show a toast when the partner changes it live (not on initial page load)
   if (!isInitial && changed && data.by !== clientId) {
     showToast(`${data.byName || "Partner"} turned subtitles ${ccEnabled ? "on" : "off"}`);
   }
@@ -1182,6 +1317,75 @@ onValue(subtitlesRef, (snap) => {
   const data = snap.val();
   renderSubtitles(data?.vtt || "", data?.name || "");
 });
+
+// ---- Container fullscreen (keeps custom subtitles locked to video in fullscreen) ----
+function getFullscreenEl() {
+  return document.fullscreenElement || document.webkitFullscreenElement;
+}
+
+function showFsButtonTemporarily() {
+  if (!currentMediaUrl) return;
+  playerWrap.classList.add("fs-visible");
+  clearTimeout(fsHideTimer);
+  fsHideTimer = setTimeout(() => {
+    playerWrap.classList.remove("fs-visible");
+  }, 2400);
+}
+
+playerWrap.addEventListener("pointermove", showFsButtonTemporarily);
+playerWrap.addEventListener("touchstart", showFsButtonTemporarily, { passive: true });
+
+async function toggleFullscreen() {
+  if (!currentMediaUrl) return;
+  try {
+    if (getFullscreenEl()) {
+      const exit = document.exitFullscreen || document.webkitExitFullscreen;
+      if (exit) await exit.call(document);
+    } else {
+      const enter = playerWrap.requestFullscreen || playerWrap.webkitRequestFullscreen;
+      if (enter) {
+        await enter.call(playerWrap);
+        // Auto-rotate to landscape on Android phones when entering fullscreen
+        if (screen.orientation?.lock) {
+          screen.orientation.lock("landscape").catch(() => {});
+        }
+      }
+    }
+  } catch {
+    // Ignore if fullscreen is unavailable on the device
+  }
+}
+
+playerFsBtn.addEventListener("click", toggleFullscreen);
+
+// Press "F" on laptop (outside text inputs) to toggle fullscreen
+document.addEventListener("keydown", (e) => {
+  const tag = document.activeElement?.tagName;
+  if (tag === "INPUT" || tag === "TEXTAREA") return;
+  if (e.key === "f" || e.key === "F") {
+    e.preventDefault();
+    toggleFullscreen();
+  }
+});
+
+function handleFullscreenChange() {
+  const isFs = Boolean(getFullscreenEl());
+  playerWrap.classList.toggle("is-fullscreen", isFs);
+  if (!isFs && screen.orientation?.unlock) {
+    try {
+      screen.orientation.unlock();
+    } catch {
+      // Ignore if orientation wasn't locked
+    }
+  }
+  updateSubtitleBounds();
+  requestAnimationFrame(updateSubtitleBounds);
+  // Extra pass for Android Chrome finishing landscape rotation
+  setTimeout(updateSubtitleBounds, 180);
+}
+
+document.addEventListener("fullscreenchange", handleFullscreenChange);
+document.addEventListener("webkitfullscreenchange", handleFullscreenChange);
 
 // =========================================================
 // 10. DISCORD-STYLE SINGLE-SIDED LIVE CHAT
