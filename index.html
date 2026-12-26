@@ -7,7 +7,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="style.css?v=12" />
+  <link rel="stylesheet" href="style.css?v=14" />
 </head>
 <body>
 
@@ -90,6 +90,9 @@
         <div id="sub-cue-box" class="sub-cue-box"></div>
       </div>
 
+      <!-- Fullscreen-only chat popups locked inside the top black letterbox bar -->
+      <div id="fs-chat-zone" class="fs-chat-zone" aria-live="polite"></div>
+
       <!-- Subtle auto-hiding fullscreen button (works in both normal & fullscreen modes) -->
       <button id="player-fs-btn" class="player-fs-btn" type="button" title="Fullscreen (F)" aria-label="Toggle fullscreen">
         <svg class="icon-enter-fs" viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
@@ -162,6 +165,6 @@
     </aside>
   </main>
 
-  <script type="module" src="script.js?v=13"></script>
+  <script type="module" src="script.js?v=14"></script>
 </body>
 </html>
