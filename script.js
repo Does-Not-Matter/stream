@@ -69,6 +69,7 @@ const playerWrap = document.getElementById("player-wrap");
 const subStage = document.getElementById("sub-stage");
 const subCueBox = document.getElementById("sub-cue-box");
 const playerFsBtn = document.getElementById("player-fs-btn");
+const fsChatZone = document.getElementById("fs-chat-zone");
 const emptyState = document.getElementById("empty-state");
 const emptyStateText = document.getElementById("empty-state-text");
 const bufferBanner = document.getElementById("buffer-banner");
@@ -132,6 +133,9 @@ let lastRenderedCueKey = "";
 let cueRafId = null;
 let fsHideTimer = null;
 let cachedMessages = [];
+let currentTopBarHeight = 0;
+let hasInitialChatSync = false;
+const seenMessageKeys = new Set();
 
 const isAbhi = () => currentUser === "Abhi";
 
@@ -1228,6 +1232,10 @@ function updateSubtitleBounds() {
   // Scale font proportionally to actual video height so mobile & fullscreen look balanced
   const fontSize = Math.max(13, Math.min(42, renderedH * 0.054));
   subCueBox.style.fontSize = `${fontSize.toFixed(1)}px`;
+  // Lock fullscreen chat popup zone strictly to the black bar above the video
+  currentTopBarHeight = offsetY;
+  fsChatZone.style.height = `${Math.max(0, offsetY)}px`;
+  fsChatZone.classList.toggle("compact", offsetY < 78);
 }
 
 function renderActiveCues() {
@@ -1436,6 +1444,9 @@ document.addEventListener("keydown", (e) => {
 function handleFullscreenChange() {
   const isFs = Boolean(getFullscreenEl());
   playerWrap.classList.toggle("is-fullscreen", isFs);
+  if (!isFs) {
+    clearFullscreenChatToasts();
+  }
   if (!isFs && screen.orientation?.unlock) {
     try {
       screen.orientation.unlock();
@@ -1576,13 +1587,81 @@ clearChatBtn.addEventListener("click", () => {
   }
 });
 
+const FS_TOAST_DURATION_MS = 5000;
+const MIN_TOP_BAR_FOR_TOAST_PX = 34;
+
+function clearFullscreenChatToasts() {
+  fsChatZone.innerHTML = "";
+}
+
+function showFullscreenChatToast(m) {
+  // Only show in fullscreen, strictly when a real top black bar exists above the video
+  if (!getFullscreenEl()) return;
+  if (currentTopBarHeight < MIN_TOP_BAR_FOR_TOAST_PX) return;
+
+  const senderName = ALLOWED_USERS.includes(m.name) ? m.name : "Abhi";
+  if (senderName === currentUser) return; // Don't pop up your own messages
+
+  // Allow up to 2 stacked popups on tall letterbox bars, or 1 on narrower bars
+  const maxToasts = currentTopBarHeight >= 86 ? 2 : 1;
+  while (fsChatZone.children.length >= maxToasts) {
+    fsChatZone.firstElementChild.remove();
+  }
+
+  const toast = document.createElement("div");
+  toast.className = [
+    "fs-chat-toast",
+    senderName === "Pratishtha" ? "from-pratishtha" : "from-abhi"
+  ].join(" ");
+
+  const senderEl = document.createElement("span");
+  senderEl.className = "fs-chat-toast-sender";
+  senderEl.textContent = senderName;
+
+  const bodyEl = document.createElement("span");
+  bodyEl.className = "fs-chat-toast-body";
+  bodyEl.textContent = m.text || "";
+
+  toast.append(senderEl, bodyEl);
+  fsChatZone.appendChild(toast);
+
+  // Trigger fade/slide-in on next frame
+  requestAnimationFrame(() => toast.classList.add("show"));
+
+  // Fade out and clean up after 5 seconds
+  setTimeout(() => {
+    toast.classList.remove("show");
+    setTimeout(() => toast.remove(), 240);
+  }, FS_TOAST_DURATION_MS);
+}
+
 onValue(query(chatRef, limitToLast(150)), (snap) => {
   const next = [];
+  const newlyArrived = [];
+
   snap.forEach((child) => {
     const val = child.val();
-    if (val) next.push(val);
+    if (!val) return;
+    next.push(val);
+
+    if (!seenMessageKeys.has(child.key)) {
+      seenMessageKeys.add(child.key);
+      if (hasInitialChatSync) {
+        newlyArrived.push(val);
+      }
+    }
   });
+
+  if (next.length === 0) {
+    seenMessageKeys.clear();
+    clearFullscreenChatToasts();
+  }
+
   const hadMessages = cachedMessages.length > 0;
+  hasInitialChatSync = true;
   cachedMessages = next;
   renderMessages(hadMessages);
+
+  // Show only the latest newly received messages in fullscreen
+  newlyArrived.slice(-2).forEach(showFullscreenChatToast);
 });
