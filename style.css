@@ -471,6 +471,91 @@ video {
   right: calc(22px + env(safe-area-inset-right, 0px));
 }
 
+/* Fullscreen-only chat popups strictly inside the top black bar */
+.fs-chat-zone {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 0;
+  z-index: 11;
+  display: none;
+  flex-direction: column;
+  align-items: flex-end;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px calc(22px + env(safe-area-inset-right, 0px)) 6px 24px;
+  overflow: hidden;
+  pointer-events: none;
+  transition: padding-right 0.2s ease;
+}
+
+.player-wrap.is-fullscreen .fs-chat-zone {
+  display: flex;
+}
+
+/* Shift left smoothly if the top-right fullscreen button is currently visible */
+.player-wrap.is-fullscreen.fs-visible .fs-chat-zone {
+  padding-right: calc(68px + env(safe-area-inset-right, 0px));
+}
+
+.fs-chat-toast {
+  max-width: min(400px, 48vw);
+  padding: 7px 12px;
+  border-radius: 10px;
+  background: rgba(17, 19, 27, 0.82);
+  backdrop-filter: blur(8px);
+  border: 1px solid rgba(255, 255, 255, 0.1);
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.45);
+  color: var(--text-body);
+  font-size: 0.82rem;
+  line-height: 1.35;
+  opacity: 0;
+  transform: translateY(-6px);
+  transition: opacity 0.22s ease, transform 0.22s ease;
+}
+
+.fs-chat-toast.show {
+  opacity: 1;
+  transform: translateY(0);
+}
+
+.fs-chat-toast-sender {
+  font-weight: 600;
+  margin-right: 6px;
+}
+
+.fs-chat-toast.from-pratishtha .fs-chat-toast-sender {
+  color: var(--pratishtha);
+}
+
+.fs-chat-toast.from-abhi .fs-chat-toast-sender {
+  color: var(--abhi);
+}
+
+.fs-chat-toast-body {
+  word-break: break-word;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+/* Single-line layout when the top black bar is narrow */
+.fs-chat-zone.compact .fs-chat-toast {
+  display: flex;
+  align-items: baseline;
+  padding: 5px 11px;
+  font-size: 0.78rem;
+  white-space: nowrap;
+}
+
+.fs-chat-zone.compact .fs-chat-toast-body {
+  display: block;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .player-wrap.has-media.fs-visible .player-fs-btn,
 .player-wrap.has-media .player-fs-btn:focus-visible {
   opacity: 1;
