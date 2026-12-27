@@ -1196,10 +1196,13 @@ function formatCueHtml(raw) {
     .replace(/\n/g, "<br>");
 }
 
+const MIN_TOP_BAR_FOR_TOAST_PX = 28;
+
 // Compute the exact painted video rectangle inside object-fit: contain
 function updateSubtitleBounds() {
-  const wrapW = playerWrap.clientWidth;
-  const wrapH = playerWrap.clientHeight;
+  const rect = playerWrap.getBoundingClientRect();
+  const wrapW = rect.width;
+  const wrapH = rect.height;
   const vidW = video.videoWidth;
   const vidH = video.videoHeight;
 
@@ -1232,10 +1235,14 @@ function updateSubtitleBounds() {
   // Scale font proportionally to actual video height so mobile & fullscreen look balanced
   const fontSize = Math.max(13, Math.min(42, renderedH * 0.054));
   subCueBox.style.fontSize = `${fontSize.toFixed(1)}px`;
-  // Lock fullscreen chat popup zone strictly to the black bar above the video
+
+  // Lock popup zone strictly inside the top black bar when one exists;
+  // fall back to a compact top-right floating pill if there is no top bar (e.g. mobile landscape)
   currentTopBarHeight = offsetY;
-  fsChatZone.style.height = `${Math.max(0, offsetY)}px`;
-  fsChatZone.classList.toggle("compact", offsetY < 78);
+  const hasTopBar = offsetY >= MIN_TOP_BAR_FOR_TOAST_PX;
+  fsChatZone.classList.toggle("floating", !hasTopBar);
+  fsChatZone.classList.toggle("compact", !hasTopBar || offsetY < 76);
+  fsChatZone.style.height = hasTopBar ? `${Math.floor(offsetY)}px` : "";
 }
 
 function renderActiveCues() {
@@ -1431,6 +1438,20 @@ async function toggleFullscreen() {
 
 playerFsBtn.addEventListener("click", toggleFullscreen);
 
+// Route double-click on video to #player-wrap fullscreen so subtitles & chat popups stay visible
+video.addEventListener("dblclick", (e) => {
+  e.preventDefault();
+  toggleFullscreen();
+});
+
+// Recalculate bar bounds after mobile orientation finishes rotating
+if (screen.orientation?.addEventListener) {
+  screen.orientation.addEventListener("change", () => {
+    updateSubtitleBounds();
+    setTimeout(updateSubtitleBounds, 200);
+  });
+}
+
 // Press "F" on laptop (outside text inputs) to toggle fullscreen
 document.addEventListener("keydown", (e) => {
   const tag = document.activeElement?.tagName;
@@ -1588,22 +1609,24 @@ clearChatBtn.addEventListener("click", () => {
 });
 
 const FS_TOAST_DURATION_MS = 5000;
-const MIN_TOP_BAR_FOR_TOAST_PX = 34;
 
 function clearFullscreenChatToasts() {
   fsChatZone.innerHTML = "";
 }
 
 function showFullscreenChatToast(m) {
-  // Only show in fullscreen, strictly when a real top black bar exists above the video
-  if (!getFullscreenEl()) return;
-  if (currentTopBarHeight < MIN_TOP_BAR_FOR_TOAST_PX) return;
+  const isFullscreen =
+    Boolean(getFullscreenEl()) || playerWrap.classList.contains("is-fullscreen");
+  if (!isFullscreen) return;
+
+  // Always measure live bounds right before rendering so stale sizes never hide a toast
+  updateSubtitleBounds();
 
   const senderName = ALLOWED_USERS.includes(m.name) ? m.name : "Abhi";
   if (senderName === currentUser) return; // Don't pop up your own messages
 
-  // Allow up to 2 stacked popups on tall letterbox bars, or 1 on narrower bars
-  const maxToasts = currentTopBarHeight >= 86 ? 2 : 1;
+  // Only stack 2 toasts if the top black bar has enough room without clipping
+  const maxToasts = currentTopBarHeight >= 115 ? 2 : 1;
   while (fsChatZone.children.length >= maxToasts) {
     fsChatZone.firstElementChild.remove();
   }
@@ -1614,6 +1637,9 @@ function showFullscreenChatToast(m) {
     senderName === "Pratishtha" ? "from-pratishtha" : "from-abhi"
   ].join(" ");
 
+  const textWrap = document.createElement("div");
+  textWrap.className = "fs-chat-toast-text";
+
   const senderEl = document.createElement("span");
   senderEl.className = "fs-chat-toast-sender";
   senderEl.textContent = senderName;
@@ -1622,15 +1648,14 @@ function showFullscreenChatToast(m) {
   bodyEl.className = "fs-chat-toast-body";
   bodyEl.textContent = m.text || "";
 
-  toast.append(senderEl, bodyEl);
+  textWrap.append(senderEl, bodyEl);
+  toast.appendChild(textWrap);
   fsChatZone.appendChild(toast);
-
-  // Trigger fade/slide-in on next frame
-  requestAnimationFrame(() => toast.classList.add("show"));
 
   // Fade out and clean up after 5 seconds
   setTimeout(() => {
-    toast.classList.remove("show");
+    if (!toast.isConnected) return;
+    toast.classList.add("hiding");
     setTimeout(() => toast.remove(), 240);
   }, FS_TOAST_DURATION_MS);
 }
