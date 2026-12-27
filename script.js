@@ -110,12 +110,17 @@ let pausedForPartnerBuffer = false;
 let bufferReportTimer = null;
 let bufferKeepaliveTimer = null;
 let myBufferRef = null;
+
 // Presence tracking state
 let isDbConnected = false;
 let hasConnectedOnce = false;
 let hasInitialPresenceSync = false;
+let hasServerOffset = false;
 let presenceMap = {};
 let myPresenceRef = null;
+let presenceHeartbeatTimer = null;
+let presenceSeq = 0;
+let lastKnownPartnerOnline = false;
 
 // Separate suppression windows so remote play never blocks a real user pause
 let ignorePlayUntil = 0;
@@ -142,6 +147,13 @@ const isAbhi = () => currentUser === "Abhi";
 // Keep laptop & Android timestamps aligned via Firebase server offset
 onValue(ref(db, ".info/serverTimeOffset"), (snap) => {
   serverOffset = snap.val() || 0;
+  hasServerOffset = true;
+
+  // Refresh presence once true server offset arrives so clock skew can't mark a live tab stale
+  if (isDbConnected && ALLOWED_USERS.includes(currentUser) && isTabForeground()) {
+    syncOwnPresence();
+  }
+  reconcilePartnerPresence(false);
 });
 const nowServer = () => Date.now() + serverOffset;
 
@@ -171,17 +183,30 @@ function bindBufferDisconnect(name) {
   onDisconnect(myBufferRef).remove();
 }
 
+const PRESENCE_HEARTBEAT_MS = 8000; // Refresh live foreground presence every 8s
+const PRESENCE_STALE_MS = 20000;    // Treat any session silent >20s as offline
+const PRESENCE_PRUNE_MS = 45000;    // Auto-delete stranded ghost entries from Firebase
+
 function getPartnerName() {
   if (currentUser === "Abhi") return "Pratishtha";
   if (currentUser === "Pratishtha") return "Abhi";
   return "";
 }
 
+// True only while this tab is actively in the foreground (not minimized or behind another tab)
+const isTabForeground = () => document.visibilityState === "visible";
+
+function isSessionFresh(info) {
+  if (!info || info.online !== true || typeof info.at !== "number") return false;
+  return nowServer() - info.at < PRESENCE_STALE_MS;
+}
+
 function isPartnerOnline() {
   const partner = getPartnerName();
   if (!partner) return false;
   const partnerSessions = presenceMap[partner];
-  return Boolean(partnerSessions && Object.keys(partnerSessions).length > 0);
+  if (!partnerSessions || typeof partnerSessions !== "object") return false;
+  return Object.values(partnerSessions).some(isSessionFresh);
 }
 
 function areBothOnline() {
@@ -193,6 +218,104 @@ function areBothOnline() {
   );
 }
 
+function stopPresenceHeartbeat() {
+  if (presenceHeartbeatTimer !== null) {
+    clearInterval(presenceHeartbeatTimer);
+    presenceHeartbeatTimer = null;
+  }
+}
+
+function clearOwnPresence() {
+  presenceSeq++;
+  stopPresenceHeartbeat();
+
+  // Never cancel onDisconnect() here — leaving it armed guarantees server cleanup
+  // even if the tab freezes or drops Wi-Fi before remove() reaches Firebase
+  const targetRef =
+    myPresenceRef ||
+    (ALLOWED_USERS.includes(currentUser)
+      ? ref(db, `presence/${currentUser}/${clientId}`)
+      : null);
+
+  myPresenceRef = null;
+
+  if (targetRef && isDbConnected) {
+    remove(targetRef).catch(() => {});
+  }
+}
+
+function syncOwnPresence() {
+  // Drop offline immediately if disconnected or tab is not in the foreground
+  if (!ALLOWED_USERS.includes(currentUser) || !isDbConnected || !isTabForeground()) {
+    clearOwnPresence();
+    return;
+  }
+
+  const nextRef = ref(db, `presence/${currentUser}/${clientId}`);
+
+  // Remove previous profile's session if switched on this same tab
+  if (myPresenceRef && myPresenceRef.toString() !== nextRef.toString()) {
+    const oldRef = myPresenceRef;
+    myPresenceRef = null;
+    remove(oldRef).catch(() => {});
+  }
+
+  const seq = ++presenceSeq;
+  stopPresenceHeartbeat();
+  myPresenceRef = nextRef;
+
+  const writePresence = () => {
+    if (seq !== presenceSeq || !isDbConnected || !isTabForeground()) return;
+    set(nextRef, { online: true, at: nowServer() }).catch(() => {});
+  };
+
+  onDisconnect(nextRef)
+    .remove()
+    .then(() => {
+      if (seq !== presenceSeq || !isDbConnected || !isTabForeground()) return;
+      writePresence();
+      presenceHeartbeatTimer = setInterval(writePresence, PRESENCE_HEARTBEAT_MS);
+    })
+    .catch(() => {});
+}
+
+// Auto-clean any old stranded ghost sessions sitting in Firebase
+function pruneStalePresence() {
+  if (!isDbConnected || !hasServerOffset) return;
+  const now = nowServer();
+
+  ALLOWED_USERS.forEach((user) => {
+    const sessions = presenceMap[user];
+    if (!sessions || typeof sessions !== "object") return;
+
+    Object.entries(sessions).forEach(([id, info]) => {
+      const isStale =
+        !info ||
+        info.online !== true ||
+        typeof info.at !== "number" ||
+        now - info.at > PRESENCE_PRUNE_MS;
+      if (isStale) {
+        remove(ref(db, `presence/${user}/${id}`)).catch(() => {});
+      }
+    });
+  });
+}
+
+function updatePartnerPresenceUI() {
+  const partner = getPartnerName();
+  if (!partner) {
+    partnerPresence.classList.add("hidden");
+    return;
+  }
+
+  const isOnline = isPartnerOnline();
+  partnerPresence.classList.remove("hidden");
+  partnerPresence.classList.toggle("online", isOnline);
+  partnerPresenceText.textContent = isOnline
+    ? `${partner} • Online`
+    : `${partner} • Offline`;
+}
+
 // Enforce the "both online" rule: pause immediately if either user drops offline
 function enforceOnlinePlaybackRule(showOfflineToast = false) {
   if (!hasInitialPresenceSync) return;
@@ -201,6 +324,7 @@ function enforceOnlinePlaybackRule(showOfflineToast = false) {
   updateStatusBar();
 
   if (areBothOnline()) return;
+
   hideUnlockOverlay();
 
   const wasPlayingLocally = !video.paused;
@@ -233,59 +357,16 @@ function enforceOnlinePlaybackRule(showOfflineToast = false) {
   }
 }
 
-function clearOwnPresence() {
-  if (!myPresenceRef) return;
-  const oldRef = myPresenceRef;
-  myPresenceRef = null;
-  // Cancel server disconnect hook and immediately remove old profile's session
-  onDisconnect(oldRef).cancel().catch(() => {});
-  remove(oldRef).catch(() => {});
-}
+function reconcilePartnerPresence(allowOfflineToast = true) {
+  if (!hasInitialPresenceSync) return;
 
-// True only while this tab is actively in the foreground (not minimized or behind another tab)
-const isTabForeground = () => document.visibilityState === "visible";
+  const nowPartnerOnline = isPartnerOnline();
+  const partnerJustDropped =
+    allowOfflineToast && lastKnownPartnerOnline && !nowPartnerOnline;
+  lastKnownPartnerOnline = nowPartnerOnline;
 
-function syncOwnPresence() {
-  // Drop offline immediately if disconnected or tab is not in the foreground
-  if (!ALLOWED_USERS.includes(currentUser) || !isDbConnected || !isTabForeground()) {
-    clearOwnPresence();
-    return;
-  }
-
-  // Store per-tab clientId so refreshing or closing a duplicate tab doesn't flicker offline
-  const nextRef = ref(db, `presence/${currentUser}/${clientId}`);
-  if (myPresenceRef && myPresenceRef.toString() !== nextRef.toString()) {
-    clearOwnPresence();
-  }
-
-  myPresenceRef = nextRef;
-  onDisconnect(nextRef)
-    .remove()
-    .then(() => {
-      // Only mark online if this profile is still active, connected, and in the foreground
-      if (myPresenceRef === nextRef && isDbConnected && isTabForeground()) {
-        set(nextRef, { online: true, at: nowServer() });
-      }
-    })
-    .catch(() => {});
-}
-
-function updatePartnerPresenceUI() {
-  const partner = getPartnerName();
-  if (!partner) {
-    partnerPresence.classList.add("hidden");
-    return;
-  }
-
-  // Partner is online if they have at least one active session under their name
-  const partnerSessions = presenceMap[partner];
-  const isOnline = Boolean(partnerSessions && Object.keys(partnerSessions).length > 0);
-
-  partnerPresence.classList.remove("hidden");
-  partnerPresence.classList.toggle("online", isOnline);
-  partnerPresenceText.textContent = isOnline
-    ? `${partner} • Online`
-    : `${partner} • Offline`;
+  updatePartnerPresenceUI();
+  enforceOnlinePlaybackRule(partnerJustDropped);
 }
 
 // Re-register presence automatically on initial connect and after Wi-Fi drops
@@ -296,9 +377,10 @@ onValue(ref(db, ".info/connected"), (snap) => {
 
   if (connected) {
     hasConnectedOnce = true;
-    if (ALLOWED_USERS.includes(currentUser)) {
-      syncOwnPresence();
-    }
+    syncOwnPresence();
+    pruneStalePresence();
+  } else {
+    stopPresenceHeartbeat();
   }
 
   updatePartnerPresenceUI();
@@ -307,24 +389,27 @@ onValue(ref(db, ".info/connected"), (snap) => {
 
 // Watch both users' presence in real time
 onValue(presenceRef, (snap) => {
-  const wasPartnerOnline = hasInitialPresenceSync && isPartnerOnline();
   presenceMap = snap.val() || {};
   hasInitialPresenceSync = true;
 
-  const nowPartnerOnline = isPartnerOnline();
-  updatePartnerPresenceUI();
-
-  // Pause automatically if the partner just went offline (or room is playing while offline)
-  enforceOnlinePlaybackRule(wasPartnerOnline && !nowPartnerOnline);
+  pruneStalePresence();
+  reconcilePartnerPresence(true);
 });
 
-// Shift to offline immediately when switching tabs, minimizing, or backgrounding the browser
+// Expire stale sessions promptly even if Firebase hasn't fired onDisconnect yet
+setInterval(() => {
+  reconcilePartnerPresence(true);
+  pruneStalePresence();
+}, 3000);
+
+// Shift to offline immediately when switching tabs, minimizing, or closing the browser
 function handleVisibilityChange() {
   syncOwnPresence();
   enforceOnlinePlaybackRule(false);
 }
 
 document.addEventListener("visibilitychange", handleVisibilityChange);
+window.addEventListener("beforeunload", clearOwnPresence);
 window.addEventListener("pagehide", () => {
   clearOwnPresence();
   enforceOnlinePlaybackRule(false);
@@ -347,8 +432,9 @@ function setCurrentUser(name) {
   updateRoleVisibility();
   handleBufferingStateChange();
   syncOwnPresence();
+  lastKnownPartnerOnline = isPartnerOnline();
   updatePartnerPresenceUI();
-  enforceOnlinePlaybackRule(false); // <-- add this
+  enforceOnlinePlaybackRule(false);
 }
 
 if (ALLOWED_USERS.includes(currentUser)) {
